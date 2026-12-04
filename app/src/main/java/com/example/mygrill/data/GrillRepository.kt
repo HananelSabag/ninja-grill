@@ -5,17 +5,20 @@ import com.example.mygrill.core.BeaconReading
 import com.example.mygrill.core.CloudReading
 import com.example.mygrill.core.CookCommand
 import com.example.mygrill.core.CookEvent
-import com.example.mygrill.core.CookEvents
-import com.example.mygrill.core.SmokeRule
+import com.example.mygrill.core.CookHistory
 import com.example.mygrill.core.CookPhase
 import com.example.mygrill.core.CookRequest
 import com.example.mygrill.core.CookSpecs
+import com.example.mygrill.core.CookWatch
+import com.example.mygrill.core.Demo
+import com.example.mygrill.core.EndReason
 import com.example.mygrill.core.ExternalReading
 import com.example.mygrill.core.GattSnapshot
 import com.example.mygrill.core.Tempwise
 import com.example.mygrill.core.GrillView
 import com.example.mygrill.core.KeyBundle
 import com.example.mygrill.core.Merge
+import com.example.mygrill.core.SmokeRule
 import com.example.mygrill.core.Source
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -78,13 +81,21 @@ data class UiState(
     val canControl: Boolean = false,
     /** The grill's panel is off (or it isn't heard) and Bluetooth can try to switch it on. */
     val canWake: Boolean = false,
-    /** The last cook we started, to prefill the cook sheet. */
+    /** The cook under way as we sent it. */
     val lastRequest: CookRequest? = null,
+    /** The last plan sent, to prefill the next one (kept across app restarts). */
+    val lastPlan: SavedPlan? = null,
     val autoStop: AutoStop? = null,
     /** Set when the app stopped the grill because the thermometer reached the pull point. */
     val autoStoppedAt: Long? = null,
     /** The cook that just ended, kept on screen until dismissed or a new cook starts. */
     val lastCook: CookSummary? = null,
+    /** When the cook under way began (null: before the app looked). */
+    val cookStartedAt: Long? = null,
+    /** Every sensor through the cook and the rest after it, for the curve. */
+    val curve: List<CookHistory.Sample> = emptyList(),
+    /** °C per minute per sensor, where there are enough readings to say. */
+    val rates: Map<String, Double> = emptyMap(),
     /** Preheat: the grill's reading when it began (the bar's start) and seconds left to the target. */
     val preheatFromC: Double? = null,
     val preheatEtaSec: Int? = null,
@@ -132,9 +143,9 @@ data class CookSummary(
     val targetC: Int?,
     /** The probe's reading the moment the heat stopped: the start of the rest-time climb. */
     val probeAtEndC: Double?,
+    /** The highest the meat has read since then. */
+    val peakC: Double? = null,
 )
-
-enum class EndReason { AUTO_STOP, MANUAL, FINISHED }
 
 /** The owner's own wireless thermometer (Tempwise), independent of the grill's channels. */
 data class ExternalState(
@@ -173,19 +184,22 @@ class GrillRepository private constructor(context: Context) {
     private var started = false
     private val holders = mutableSetOf<String>()
 
-    /** The previous merged view, alerts already sent this cook, and since when nothing has run. */
-    private var lastView: GrillView? = null
-    private val fired = mutableSetOf<CookEvent>()
-    private var quietSince: Long? = null
-    private var unheardSince: Long? = null
-    private var startedAlertAt = 0L
+    /** Follows the cook and says what happened; the readings along the way; our own one-time alerts. */
+    private val watch = CookWatch()
+    private val history = CookHistory()
+    private val told = mutableSetOf<CookEvent>()
+    /** A cook saved by a process that died, until the first sight of the grill says if it still runs. */
+    private var saved: SavedCook? = null
+    private var startSentAt = 0L
     /** Skip preheat was asked for at start: the grill ignores it then, so it is re-sent once preheat begins. */
     private var skipWhenPreheating = false
     private var autoStopTriedAt = 0L
     private var autoStopFailures = 0
-    private var cookStartedAt: Long? = null
     /** Debug builds: a made-up grill on screen. Commands and alerts are off while it's set. */
     private var demo: GrillView? = null
+    /** Debug builds: a made-up grill that answers, driven through the real machinery. */
+    private var sim: Demo.Sim? = null
+    private var simRequest: CookRequest? = null
     private var cookProbeKey: String? = null
     private var manualStopAt = 0L
 
@@ -203,9 +217,20 @@ class GrillRepository private constructor(context: Context) {
             keyLoaded = keys != null,
             grillAddress = prefs.getString(PREF_ADDRESS, null),
             external = prefs.getString(PREF_EXT_ADDRESS, null)?.let { ExternalState(it, prefs.getString(PREF_EXT_NAME, null)) },
+            lastPlan = CookStore.plan(prefs.getString(PREF_PLAN, null)),
         ),
     )
     val state: StateFlow<UiState> = _state.asStateFlow()
+
+    init {
+        // The process died mid-cook: pick the cook up again, its thermometer stop included.
+        saved = CookStore.cook(prefs.getString(PREF_COOK, null))?.takeIf { System.currentTimeMillis() - it.savedAt < SAVED_COOK_MS }
+        saved?.let { c ->
+            cookProbeKey = c.probeKey
+            watch.restore(c.startedAt)
+            _state.update { it.copy(lastRequest = c.request, autoStop = c.autoStop, cookStartedAt = c.startedAt, cookActive = true) }
+        }
+    }
 
     // ------------------------------------------------------------------ lifecycle
 
@@ -346,23 +371,36 @@ class GrillRepository private constructor(context: Context) {
 
     fun startCook(request: CookRequest, autoStop: AutoStop? = null) {
         if (_state.value.command is CommandStatus.Busy || _state.value.startingSince != null) return
+        val now = System.currentTimeMillis()
+        val plan = SavedPlan(request.copy(skipPreheat = false, skipIgnition = false), autoStop?.targetC)
+        prefs.edit().putString(PREF_PLAN, CookStore.toJson(plan)).apply()
         _state.update {
-            it.copy(autoStop = autoStop, autoStoppedAt = null, lastAutoStop = null, lastCook = null,
-                startingSince = System.currentTimeMillis(), startUnconfirmedAt = null)
+            it.copy(autoStop = autoStop, autoStoppedAt = null, lastAutoStop = null, lastCook = null, lastPlan = plan,
+                startingSince = now, startUnconfirmedAt = null)
         }
+        startSentAt = now
         skipWhenPreheating = request.skipPreheat
         cookProbeKey = autoStop?.probeKey
         autoStopTriedAt = 0L
         autoStopFailures = 0
+        told.clear()
+        notifier.cancelAll()
         cook(CommandKind.START, request)
         // Called from a tap, so the app is in front: the one moment Android lets the watch start.
         MonitorService.start(app)
     }
 
-    /** Re-issue the running cook with changes (temperature, remaining time, Woodfire, probes). */
+    /**
+     * Re-issue the running cook with changes (temperature, remaining time, Woodfire, probes). What
+     * stops it changes only once the grill took the command; a failed one leaves the cook as it was.
+     */
     fun updateCook(request: CookRequest, autoStop: AutoStop? = _state.value.autoStop) {
-        _state.update { it.copy(autoStop = autoStop) }
-        cook(CommandKind.UPDATE, request)
+        cook(CommandKind.UPDATE, request) {
+            _state.update { it.copy(autoStop = autoStop) }
+            cookProbeKey = autoStop?.probeKey ?: cookProbeKey
+            told -= CookEvent.PULL_SOON
+            saveCook()
+        }
     }
 
     /**
@@ -384,25 +422,58 @@ class GrillRepository private constructor(context: Context) {
 
     fun dismissLastCook() = _state.update { it.copy(lastCook = null) }
 
-    /** Show [name] from [com.example.mygrill.core.Demo] instead of the real grill (null: back to real). */
+    /** Show [name] from [Demo] instead of the real grill (null: back to real). */
     fun setDemo(name: String?) {
-        demo = name?.let { com.example.mygrill.core.Demo.view(it) }
+        sim = if (name == "sim") Demo.Sim() else null
+        if (sim != null) {
+            demo = null
+            _state.update {
+                it.copy(
+                    demo = true, curve = emptyList(), rates = emptyMap(), lastCook = null, autoStop = null, startingSince = null, waitingForLid = false, cookStartedAt = null,
+                    external = ExternalState("00:00:00:00:00:00", "TNT-2BW", connected = true),
+                )
+            }
+            return recompute()
+        }
+        val scene = name?.let { Demo.scene(it) }
+        demo = scene?.view
         val now = System.currentTimeMillis()
-        val stop = AutoStop("ninja0", 56, 56 - _state.value.carryoverC)
+        val stop = AutoStop("ext0", 56, 56 - _state.value.carryoverC)
         _state.update {
             it.copy(
-                autoStop = stop.takeIf { name == "preheat" || name == "cooking" },
-                preheatFromC = 40.0.takeIf { name == "preheat" },
-                preheatEtaSec = 230.takeIf { name == "preheat" },
-                pullEtaSec = 690.takeIf { name == "cooking" },
+                demo = demo != null,
+                external = scene?.external?.let { r -> ExternalState("00:00:00:00:00:00", "TNT-2BW", connected = true, reading = r.copy(atMillis = now + 3_600_000)) }
+                    ?: prefs.getString(PREF_EXT_ADDRESS, null)?.let { a -> ExternalState(a, prefs.getString(PREF_EXT_NAME, null)) },
+                autoStop = stop.takeIf { scene?.armed == true },
+                preheatFromC = 40.0.takeIf { scene?.view?.phase == CookPhase.PREHEAT },
+                preheatEtaSec = 230.takeIf { scene?.view?.phase == CookPhase.PREHEAT },
+                pullEtaSec = 690.takeIf { scene?.armed == true && scene.view.phase == CookPhase.COOKING },
+                cookStartedAt = (now - 26 * 60_000).takeIf { scene?.curve == true },
+                curve = if (scene?.curve == true) Demo.curve(now, scene.resting) else emptyList(),
+                rates = if (scene?.resting == true) mapOf("ext0" to 0.4, "grill" to -6.2) else if (scene?.curve == true) mapOf("ext0" to 1.1, "ext1" to 0.7, "grill" to 0.4) else emptyMap(),
                 startingSince = when (name) { "starting" -> now - 21_000; "lid" -> now - 9_000; else -> null },
                 waitingForLid = name == "lid",
-                demo = demo != null,
-                lastCook = if (name == "done") CookSummary(now - 43 * 60_000, now - 7 * 60_000, EndReason.AUTO_STOP, "ninja0", stop.pullC, 56, 52.4) else null,
+                lastRequest = null,
+                command = null,
+                lastCook = when {
+                    scene?.resting == true -> CookSummary(now - 43 * 60_000, now - 7 * 60_000, EndReason.AUTO_STOP, "ext0", stop.pullC, 56, 52.4, 55.0)
+                    name == "done" -> CookSummary(now - 25 * 60_000, now - 2 * 60_000, EndReason.FINISHED, null, null, null, null)
+                    else -> null
+                },
             )
         }
         recompute()
     }
+
+    /** Debug: post one alert (or the ongoing card) as the screen stands, to look at it. */
+    fun previewAlert(name: String) {
+        notifier.ensureChannels()
+        if (name == "LIVE") return notifier.updateLive(_state.value)
+        runCatching { CookEvent.valueOf(name) }.getOrNull()?.let { notifier.alert(it, _state.value, appInFront = false) }
+    }
+
+    /** A harmless alert so the owner hears and sees one before trusting them with a steak. */
+    fun testAlert() = notifier.test()
 
     fun stopCook() = execute(
         CommandKind.STOP,
@@ -411,6 +482,7 @@ class GrillRepository private constructor(context: Context) {
         onSuccess = {
             _state.update { it.copy(lastRequest = null, autoStop = null) }
             gattSnapshot = null
+            startSentAt = 0L
         },
     )
 
@@ -424,66 +496,60 @@ class GrillRepository private constructor(context: Context) {
         }
     }
 
-    /** Recent readings per probe, for the time-to-pull estimate: (millis, °C), one every 10 s, 10 min. */
-    private val history = mutableMapOf<String, ArrayDeque<Pair<Long, Double>>>()
-
-    private fun recordProbes(now: Long) {
-        for (key in listOf("ninja0", "ninja1", "ext0", "ext1", GRILL_KEY)) {
-            val t = (if (key == GRILL_KEY) _state.value.view?.grillC else probeTemp(key)) ?: continue
-            val h = history.getOrPut(key) { ArrayDeque() }
-            if (h.isEmpty() || now - h.last().first >= 10_000) h.addLast(now to t)
-            while (h.isNotEmpty() && now - h.first().first > 10 * 60_000) h.removeFirst()
+    /** One sample of every sensor every few seconds through a cook, and through the rest after it. */
+    private fun record(now: Long) {
+        val s = _state.value
+        val resting = s.lastCook?.let { now - it.endedAt < CookWatch.REST_WATCH_MS } == true
+        if (!watch.running && !resting) return
+        val v = s.view
+        val added = history.add(now) { k ->
+            when (val key = CookHistory.KEYS[k]) {
+                "grill" -> v?.grillC
+                "air" -> v?.airC
+                "smoke" -> v?.smokeC
+                else -> probeTemp(key)
+            }
+        }
+        if (!added) return
+        val warming = v?.phase == CookPhase.PREHEAT || v?.phase == CookPhase.IGNITION
+        val target = v?.setpoint?.let { sp -> if (v.mode == com.example.mygrill.core.CookMode.GRILL && sp in 1..3) CookSpecs.GRILL_LEVEL_C[sp - 1] else sp }
+        val last = s.lastCook
+        val restNow = last?.probeKey?.let(::probeTemp)
+        _state.update {
+            it.copy(
+                curve = history.snapshot(),
+                rates = CookHistory.KEYS.mapNotNull { k -> history.ratePerMin(k)?.let { r -> k to r } }.toMap(),
+                pullEtaSec = it.autoStop?.let { a -> history.etaSec(a.probeKey, a.pullC.toDouble()) },
+                // The grill climbs fast: a minute of readings is enough for its estimate.
+                preheatEtaSec = if (warming && target != null) history.etaSec("grill", target.toDouble(), 60_000L) else null,
+                lastCook = if (last != null && restNow != null && restNow > (last.peakC ?: 0.0)) last.copy(peakC = restNow) else it.lastCook,
+            )
         }
     }
 
-    /**
-     * Seconds until [key] reaches [pullC], from a least-squares line through its last minutes.
-     * Nothing until there are 3+ minutes of readings and the meat is actually warming (>0.1°/min):
-     * a guess from a flat or noisy line would be worse than no number.
-     */
-    private fun eta(key: String, pullC: Int, minWindowMs: Long = 3 * 60_000L): Int? {
-        val h = history[key] ?: return null
-        if (h.size < 4 || h.last().first - h.first().first < minWindowMs) return null
-        val t0 = h.first().first
-        val xs = h.map { (it.first - t0) / 1000.0 }
-        val ys = h.map { it.second }
-        val mx = xs.average()
-        val my = ys.average()
-        val sxx = xs.sumOf { (it - mx) * (it - mx) }
-        if (sxx == 0.0) return null
-        val slope = xs.indices.sumOf { (xs[it] - mx) * (ys[it] - my) } / sxx // °C per second
-        if (slope * 60 < 0.1) return null
-        val remaining = pullC - ys.last()
-        return if (remaining <= 0) 0 else (remaining / slope).toInt()
+    /** A stop that was taken but left the grill heating: arm the same target again rather than trust it. */
+    private fun checkStopTook(phase: CookPhase?, now: Long) {
+        val last = _state.value.lastAutoStop ?: return
+        if (!watch.running || phase?.heating != true || _state.value.command is CommandStatus.Busy) return
+        if (now - autoStopTriedAt < STOP_TAKES_MS || (probeTemp(last.probeKey) ?: 0.0) < last.pullC) return
+        _state.update { it.copy(autoStop = last) }
     }
 
     /** Stop the grill when a thermometer-driven cook reaches its pull point. Runs on every refresh. */
-    private fun checkAutoStop() {
-        recordProbes(System.currentTimeMillis())
-        val a = _state.value.autoStop
-        val v = _state.value.view
-        val preheating = v?.phase == CookPhase.PREHEAT || v?.phase == CookPhase.IGNITION
-        val target = v?.setpoint?.let { sp -> if (v.mode == com.example.mygrill.core.CookMode.GRILL && sp in 1..3) CookSpecs.GRILL_LEVEL_C[sp - 1] else sp }
-        _state.update {
-            it.copy(
-                pullEtaSec = a?.let { s -> eta(s.probeKey, s.pullC) },
-                // The grill climbs fast: a minute of readings is enough for its estimate.
-                preheatEtaSec = if (preheating && target != null) eta(GRILL_KEY, target, 60_000L) else null,
-            )
-        }
-        a ?: return
-        val phase = _state.value.view?.phase ?: return
-        if (phase == CookPhase.IDLE || phase == CookPhase.OFF || phase == CookPhase.DONE) {
-            _state.update { it.copy(autoStop = null) } // the cook ended some other way
+    private fun checkAutoStop(now: Long) {
+        val phase = _state.value.view?.phase
+        val a = _state.value.autoStop ?: return checkStopTook(phase, now)
+        if (!watch.running) {
+            // Armed with the start: the grill still says "ready" for the seconds it takes to light.
+            if (_state.value.startingSince == null && now - startSentAt > LATE_START_MS) _state.update { it.copy(autoStop = null, pullEtaSec = null) }
             return
         }
-        if (!phase.heating || _state.value.command is CommandStatus.Busy) return
+        if (phase?.heating != true || _state.value.command is CommandStatus.Busy) return
         val t = probeTemp(a.probeKey) ?: return
         if (t >= a.pullC - PULL_SOON_C) announce(CookEvent.PULL_SOON)
         if (t >= a.pullC) {
             // The target stays armed until a stop goes through: a failed stop (out of range, no
             // internet) is retried every few seconds rather than letting the grill keep heating.
-            val now = System.currentTimeMillis()
             if (now - autoStopTriedAt < AUTO_STOP_RETRY_MS) return
             autoStopTriedAt = now
             if (_state.value.lastAutoStop != a) _state.update { it.copy(autoStoppedAt = now, lastAutoStop = a) }
@@ -498,8 +564,11 @@ class GrillRepository private constructor(context: Context) {
      * ignition it skips the ignition (the cloud gets its own "skip ignition" key).
      */
     fun skipPreheat() {
+        val phase = _state.value.view?.phase
+        // Outside the warm-up the same command would restart the cook.
+        if (phase != CookPhase.PREHEAT && phase != CookPhase.IGNITION) return
         val current = currentRequest() ?: return fail(CommandKind.SKIP_PREHEAT, "unknown cook settings")
-        val igniting = _state.value.view?.phase == CookPhase.IGNITION
+        val igniting = phase == CookPhase.IGNITION
         cook(CommandKind.SKIP_PREHEAT, current.copy(skipPreheat = true, skipIgnition = igniting))
     }
 
@@ -534,17 +603,31 @@ class GrillRepository private constructor(context: Context) {
 
     /** The cook timer only starts after preheat: until then the full time is still ahead. */
     private fun remainingSeconds(view: GrillView): Int? = when (view.phase) {
-        CookPhase.PREHEAT, CookPhase.IGNITION -> view.secondsSet
-        else -> view.secondsLeft?.takeIf { it > 0 } ?: view.secondsSet
+        CookPhase.PREHEAT, CookPhase.IGNITION -> view.secondsSet?.takeIf { it >= 60 }
+        // The grill takes whole minutes: a change in the last one asks for a full minute.
+        else -> (view.secondsLeft?.takeIf { it > 0 } ?: view.secondsSet)?.coerceAtLeast(60)
     }
 
-    private fun cook(kind: CommandKind, request: CookRequest) {
-        val ble = runCatching { CookCommand.ble(request) }.getOrElse { return fail(kind, it.message ?: "invalid") }
+    private fun cook(kind: CommandKind, request: CookRequest, onTaken: () -> Unit = {}) {
+        val ble = runCatching { CookCommand.ble(request) }.getOrElse {
+            if (kind == CommandKind.START) _state.update { s -> s.copy(startingSince = null, autoStop = null) }
+            return fail(kind, it.message ?: "invalid")
+        }
         val cloudCmd = CookCommand.cloud(request)
+        simRequest = request
         execute(kind, ble = ble, viaCloud = { s -> cloud.startCook(s, cloudCmd) }, onSuccess = {
-            _state.update { it.copy(lastRequest = request.copy(skipPreheat = false)) }
+            _state.update { it.copy(lastRequest = request.copy(skipPreheat = false, skipIgnition = false)) }
+            onTaken()
+            saveCook()
         })
     }
+
+    private fun saveCook() {
+        val s = _state.value
+        prefs.edit().putString(PREF_COOK, CookStore.toJson(SavedCook(s.lastRequest, s.autoStop, watch.startedAt, cookProbeKey, System.currentTimeMillis()))).apply()
+    }
+
+    private fun forgetCook() = prefs.edit().remove(PREF_COOK).apply()
 
     /** Channels to try for a command, best first. AUTO prefers BLE while the grill is heard. */
     private fun routes(): List<Source> {
@@ -571,10 +654,27 @@ class GrillRepository private constructor(context: Context) {
     ) {
         // One command at a time, end to end: a second tap while one is in flight is dropped.
         if (_state.value.command is CommandStatus.Busy) return
-        if (demo != null) return fail(kind, "demo mode: nothing is sent")
+        if (demo != null) {
+            _state.update { it.copy(startingSince = null) }
+            return fail(kind, "demo mode: nothing is sent")
+        }
+        sim?.let { s ->
+            _state.update { it.copy(command = CommandStatus.Busy(kind, System.currentTimeMillis())) }
+            scope.launch {
+                delay(700)
+                if (kind == CommandKind.STOP || kind == CommandKind.WAKE) s.stop(System.currentTimeMillis()) else simRequest?.let { s.start(it, System.currentTimeMillis()) }
+                onSuccess()
+                settle(CommandStatus.Done(kind, Source.BLE, System.currentTimeMillis()))
+            }
+            return
+        }
         val candidates = if (wake) wakeRoutes() else routes()
         val routes = candidates.filter { (it == Source.BLE && ble != null) || (it == Source.CLOUD && viaCloud != null) }
-        if (routes.isEmpty()) return fail(kind, "no channel can reach the grill")
+        if (routes.isEmpty()) {
+            if (kind == CommandKind.START) startFailed()
+            if (kind == CommandKind.STOP && _state.value.autoStop != null && ++autoStopFailures >= 2) announce(CookEvent.STOP_FAILED)
+            return fail(kind, "no channel can reach the grill")
+        }
         _state.update { it.copy(command = CommandStatus.Busy(kind, System.currentTimeMillis())) }
         scope.launch {
             var error: Throwable? = null
@@ -598,7 +698,7 @@ class GrillRepository private constructor(context: Context) {
                 }
                 error = result.exceptionOrNull()
             }
-            if (kind == CommandKind.START) _state.update { it.copy(startingSince = null) }
+            if (kind == CommandKind.START) startFailed()
             if (kind == CommandKind.STOP && _state.value.autoStop != null && ++autoStopFailures >= 2) announce(CookEvent.STOP_FAILED)
             settle(CommandStatus.Failed(kind, error?.message ?: "failed", System.currentTimeMillis()))
         }
@@ -618,6 +718,14 @@ class GrillRepository private constructor(context: Context) {
             if (cloudOk) add(Source.CLOUD)
             if (ble && !heard) add(Source.BLE)
         }
+    }
+
+    /** The start never reached the grill: nothing is pending or armed any more. */
+    private fun startFailed() {
+        skipWhenPreheating = false
+        startSentAt = 0L
+        _state.update { it.copy(startingSince = null, autoStop = null) }
+        announce(CookEvent.START_FAILED)
     }
 
     private fun fail(kind: CommandKind, message: String) = settle(CommandStatus.Failed(kind, message, System.currentTimeMillis()))
@@ -793,67 +901,90 @@ class GrillRepository private constructor(context: Context) {
     private fun recompute() {
         val now = System.currentTimeMillis()
         ageExternal(now)
-        val view = demo ?: Merge.view(beacon, cloudReading, now, gattSnapshot)
+        sim?.let { s -> updateExternal { it.copy(connected = true, reading = s.external(now)) } }
+        val view = demo ?: sim?.view(now) ?: Merge.view(beacon, cloudReading, now, gattSnapshot)
         // No commands into the void: a grill that is off or unheard can't take one.
         val reachable = view != null && view.phase != CookPhase.OFF
         // A stop switches a self-switched-off panel back on, over Bluetooth or the cloud.
         val canWake = !reachable && wakeRoutes().isNotEmpty()
         _state.update {
-            it.copy(view = view, nowMillis = now, canControl = reachable && (demo != null || routes().isNotEmpty()), canWake = canWake,
-                cookActive = demo == null && cookActive(view, now))
+            it.copy(view = view, nowMillis = now, canControl = reachable && (demo != null || sim != null || routes().isNotEmpty()), canWake = canWake)
         }
         if (demo != null) return
-        trackCook(lastView, view, now)
-        CookEvents.between(lastView, view).forEach(::announce)
-        if (view != null) lastView = view
+        watchCook(view, now)
         resolveStart(view, now)
-        val lid = view?.phase == CookPhase.WAITING_LID || (_state.value.startingSince != null && view?.lidOpen == true)
-        if (lid != _state.value.waitingForLid) {
-            if (lid) announce(CookEvent.LID_OPEN)
-            _state.update { it.copy(waitingForLid = lid) }
-        }
+        val s = _state.value
+        val lid = view?.phase == CookPhase.WAITING_LID || (s.startingSince != null && view?.lidOpen == true)
+        val active = cookActive(view, now)
+        if (lid != s.waitingForLid || active != s.cookActive) _state.update { it.copy(waitingForLid = lid, cookActive = active) }
         if (skipWhenPreheating && view?.phase == CookPhase.PREHEAT && _state.value.command !is CommandStatus.Busy) {
             skipWhenPreheating = false
             skipPreheat()
         }
-        checkAutoStop()
+        checkAutoStop(now)
+        record(now)
     }
 
-    /**
-     * Notes when a cook begins (and the grill's reading as preheat starts, for the bar) and, when the
-     * heat stops, writes the summary that stays on screen: what stopped it and the meat at that moment.
-     */
-    private fun trackCook(prev: GrillView?, now: GrillView?, at: Long) {
-        if (prev == null || now == null) return
-        fun live(p: CookPhase) = p.heating || p == CookPhase.WAITING_LID
-        val warming = { p: CookPhase -> p == CookPhase.PREHEAT || p == CookPhase.IGNITION }
-        if (!live(prev.phase) && live(now.phase)) cookStartedAt = at
-        if (!warming(prev.phase) && warming(now.phase)) _state.update { it.copy(preheatFromC = now.grillC) }
-        if (live(prev.phase) && !live(now.phase)) {
-            val s = _state.value
-            val auto = s.lastAutoStop?.takeIf { s.autoStoppedAt != null && at - s.autoStoppedAt < 3 * 60_000 }
-            val key = auto?.probeKey ?: s.autoStop?.probeKey ?: cookProbeKey
-            val target = auto ?: s.autoStop
-            _state.update {
-                it.copy(
-                    preheatFromC = null,
-                    lastCook = CookSummary(
-                        startedAt = cookStartedAt,
-                        endedAt = at,
-                        reason = when {
-                            auto != null -> EndReason.AUTO_STOP
-                            at - manualStopAt < 2 * 60_000 -> EndReason.MANUAL
-                            else -> EndReason.FINISHED
-                        },
-                        probeKey = key,
-                        pullC = target?.pullC,
-                        targetC = target?.targetC,
-                        probeAtEndC = key?.let(::probeTemp),
-                    ),
-                )
+    /** Runs the cook's watch and acts on what it says: alerts out, stale ones down, the summary of an end. */
+    private fun watchCook(view: GrillView?, now: Long) {
+        val s = _state.value
+        // A cook restored from a process that died: the first sight of the grill settles whether it still runs.
+        if (saved != null && view != null && view.sources.isNotEmpty()) {
+            saved = null
+            if (!view.phase.heating && view.phase != CookPhase.WAITING_LID) {
+                forgetCook()
+                _state.update { it.copy(autoStop = null, lastRequest = null, cookStartedAt = null) }
             }
-            cookStartedAt = null
         }
+        val wasRunning = watch.running
+        val armed = s.autoStop
+        val rest = s.lastCook?.takeIf { it.reason == EndReason.AUTO_STOP }
+        val out = watch.update(
+            CookWatch.Input(
+                now = now, view = view,
+                starting = s.startingSince != null,
+                armed = armed != null,
+                armedProbeC = armed?.let { probeTemp(it.probeKey) },
+                ownerStopped = now - manualStopAt < STOP_RECENT_MS,
+                autoStopped = s.lastAutoStop != null && now - autoStopTriedAt < STOP_RECENT_MS,
+                restTargetC = rest?.targetC,
+                restC = rest?.probeKey?.let(::probeTemp),
+                lowBattery = armed != null && armed.probeKey.startsWith("ext") && s.external?.reading?.probeBatteryPct
+                    ?.getOrNull(armed.probeKey.removePrefix("ext").toInt())?.let { it in 1..LOW_BATTERY_PCT } == true,
+            ),
+        )
+        if (watch.running && !wasRunning) began()
+        val warming = view?.phase == CookPhase.PREHEAT || view?.phase == CookPhase.IGNITION
+        if (warming && s.preheatFromC == null && view?.grillC != null) _state.update { it.copy(preheatFromC = view.grillC) }
+        if (!warming && s.preheatFromC != null) _state.update { it.copy(preheatFromC = null) }
+        out.ended?.let(::finished)
+        out.cleared.forEach(notifier::cancel)
+        out.events.forEach(::announce)
+    }
+
+    private fun began() {
+        history.clear()
+        told.clear()
+        _state.update {
+            it.copy(cookStartedAt = watch.startedAt, lastCook = null, curve = emptyList(), rates = emptyMap(), lastAutoStop = null, autoStoppedAt = null)
+        }
+        saveCook()
+    }
+
+    /** Writes the summary that stays on screen: what stopped the cook and the meat at that moment. */
+    private fun finished(end: CookWatch.Ended) {
+        val s = _state.value
+        val auto = s.lastAutoStop?.takeIf { end.reason == EndReason.AUTO_STOP }
+        val target = auto ?: s.autoStop
+        val key = target?.probeKey ?: cookProbeKey
+        _state.update {
+            it.copy(
+                cookStartedAt = null, autoStop = null, pullEtaSec = null, preheatEtaSec = null, lastRequest = null,
+                lastCook = CookSummary(end.startedAt, end.endedAt, end.reason, key, target?.pullC, target?.targetC, key?.let(::probeTemp), key?.let(::probeTemp)),
+            )
+        }
+        startSentAt = 0L
+        forgetCook()
     }
 
     /** The start in flight ends when the grill reports heating, or after a while without that. */
@@ -866,40 +997,27 @@ class GrillRepository private constructor(context: Context) {
             now - since > (if (view?.lidOpen == true) LID_WAIT_MS else START_CONFIRM_MS) && _state.value.command !is CommandStatus.Busy -> {
                 skipWhenPreheating = false
                 _state.update { it.copy(startingSince = null, startUnconfirmedAt = now) }
+                announce(CookEvent.START_FAILED)
             }
         }
     }
 
     /**
-     * A cook runs, or the grill asks for something. While the grill isn't heard the last answer
-     * stands (Bluetooth drops for a minute all the time), for up to half an hour.
+     * Worth watching with the app closed: a cook (a lost link included, for a while), a start in
+     * flight, the grill asking for something, or meat resting toward its target.
      */
     private fun cookActive(view: GrillView?, now: Long): Boolean {
-        if (view == null) {
-            val since = unheardSince ?: now.also { unheardSince = it }
-            return _state.value.cookActive && now - since < UNHEARD_GIVE_UP_MS
-        }
-        unheardSince = null
-        val active = view.phase.heating || view.phase == CookPhase.WAITING_LID || view.phase == CookPhase.RESTING ||
-            view.prompt != null || _state.value.autoStop != null
-        // A new cook may alert again: forget what was sent once the grill has been quiet for a minute.
-        if (active) quietSince = null else {
-            val since = quietSince ?: now.also { quietSince = it }
-            if (now - since > QUIET_RESET_MS) fired.clear()
-        }
-        return active
+        val s = _state.value
+        val rest = s.lastCook?.takeIf { it.reason == EndReason.AUTO_STOP && it.targetC != null && now - it.endedAt < REST_ACTIVE_MS }
+        val resting = rest?.probeKey?.let(::probeTemp)?.let { it < rest.targetC!! } == true
+        return watch.running || s.startingSince != null || s.autoStop != null || resting ||
+            view?.phase == CookPhase.RESTING || (view?.prompt != null && view.phase != CookPhase.OFF)
     }
 
-    /** One alert per moment per cook, and only if the owner wants them. A start opens a new cook. */
+    /** Our own moments are told once a cook; the watch already does that for its own. */
     private fun announce(event: CookEvent) {
-        if (event == CookEvent.STARTED) {
-            val now = System.currentTimeMillis()
-            if (now - startedAlertAt < RESTART_ALERT_GAP_MS) return
-            startedAlertAt = now
-            fired.clear()
-        }
-        if (!fired.add(event)) return
-        if (_state.value.notify) notifier.alert(event, _state.value)
+        if (event in OWN_EVENTS && !told.add(event)) return
+        if (_state.value.notify) notifier.alert(event, _state.value, appInFront = "ui" in holders)
     }
 
     private fun saveSession(s: Session?) {
@@ -925,14 +1043,20 @@ class GrillRepository private constructor(context: Context) {
         private const val PREF_CARRYOVER = "carryover_c"
         private const val PREF_NOTIFY_ASKED = "notify_asked"
         private const val PULL_SOON_C = 3
-        private const val QUIET_RESET_MS = 60_000L
-        private const val RESTART_ALERT_GAP_MS = 2 * 60_000L
         private const val AUTO_STOP_RETRY_MS = 8_000L
-        private const val GRILL_KEY = "grill"
         /** From the tap: up to 20 s of cloud confirmation plus the grill's own first report. */
         private const val START_CONFIRM_MS = 35_000L
         private const val LID_WAIT_MS = 10 * 60_000L
-        private const val UNHEARD_GIVE_UP_MS = 30 * 60_000L
+        /** A grill that lights later than that from our start isn't our start any more. */
+        private const val LATE_START_MS = 3 * 60_000L
+        private const val STOP_TAKES_MS = 25_000L
+        private const val STOP_RECENT_MS = 2 * 60_000L
+        private const val REST_ACTIVE_MS = 20 * 60_000L
+        private const val SAVED_COOK_MS = 13 * 3_600_000L
+        private const val LOW_BATTERY_PCT = 10
+        private val OWN_EVENTS = setOf(CookEvent.PULL_SOON, CookEvent.PULL_NOW, CookEvent.STOP_FAILED, CookEvent.START_FAILED)
+        private const val PREF_COOK = "cook"
+        private const val PREF_PLAN = "last_plan"
         private const val PREF_ONBOARDED = "onboarded"
         private const val PREF_EMAIL = "email"
         private const val PREF_ADDRESS = "grill_address"

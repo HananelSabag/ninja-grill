@@ -20,7 +20,7 @@ Used beside a hot grill with one free hand, at arm's length, outdoors in dayligh
 
 ## Capabilities and Constraints
 - Monitoring: BLE advertisement beacon (phase, lid, probes, grill sensor), AWS cloud telemetry, GATT state replies.
-- Control: 7 modes with the vendor's own ranges, Woodfire smoke, skip preheat, probe targets, stop, live changes. Start needs a confirmation; stop never does.
+- Control: 7 modes with the vendor's own ranges, Woodfire smoke, skip preheat, probe targets, stop, live changes. Start is held after a live check; stop asks once.
 - External probes: Tempwise TNT-2BW two-probe base, read only (shared GATT link, one reading a second).
 - Hebrew, right-to-left. Android only (Kotlin + Jetpack Compose).
 - No recipes or cooking charts (explicit). Presets and history are deferred.

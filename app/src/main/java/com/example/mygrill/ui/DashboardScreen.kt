@@ -4,24 +4,33 @@ import android.Manifest
 import android.bluetooth.BluetoothAdapter
 import android.content.Intent
 import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.ui.semantics.Role
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -29,10 +38,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.windowInsetsTopHeight
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -42,17 +49,17 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -63,52 +70,67 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.text.withStyle
+import androidx.core.app.NotificationManagerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import com.example.mygrill.R
 import com.example.mygrill.core.CookMode
 import com.example.mygrill.core.CookPhase
-import com.example.mygrill.core.CookSpecs
-import com.example.mygrill.core.GrillView
 import com.example.mygrill.core.Source
 import com.example.mygrill.data.BeaconScanner
 import com.example.mygrill.data.BleProblem
 import com.example.mygrill.data.Channel
+import com.example.mygrill.data.CommandKind
 import com.example.mygrill.data.CommandStatus
-import com.example.mygrill.data.CookSummary
-import com.example.mygrill.data.EndReason
 import com.example.mygrill.data.GrillRepository
+import com.example.mygrill.data.Notifier
 import com.example.mygrill.data.UiState
 import com.example.mygrill.ui.theme.G
-import com.example.mygrill.ui.theme.LiveNumeral
 import com.example.mygrill.ui.theme.Numeric
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
-private enum class Stage { NONE, READY, STARTING, COOKING }
+private enum class Stage { NONE, READY, FINISHED, STARTING, COOKING }
 
 /**
- * One screen with a fixed frame: the grill, its heat card (always in the same place), then what
- * the moment needs: the planner (ready), the start in flight, or the cook under way. Connection
- * lives in a pill up top; the one big action is always at the bottom; heat and stop ask first.
+ * One screen, and the grill is its centre: it stays in place on its stage while everything under it
+ * changes with the moment (plan, start, cook, rest). Connection lives in a pill up top; the one big
+ * action is always at the bottom; lighting is held, stopping asks once.
  */
 @Composable
-fun DashboardScreen(state: UiState, repo: GrillRepository, onLogin: () -> Unit, onSettings: () -> Unit, onFindThermometer: () -> Unit) {
+fun DashboardScreen(state: UiState, repo: GrillRepository, open: String?, onOpened: () -> Unit, onLogin: () -> Unit, onSettings: () -> Unit) {
+    val context = LocalContext.current
+    val haptics = LocalView.current
     val snackbar = remember { SnackbarHostState() }
     val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { repo.restart() }
     val enableBt = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { repo.restart() }
-    // Alerts need Android's yes (13+). Asked once, on first open; settings can switch them off.
-    val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { repo.markNotificationsAsked() }
+    var alertsAllowed by remember { mutableStateOf(NotificationManagerCompat.from(context).areNotificationsEnabled()) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { alertsAllowed = NotificationManagerCompat.from(context).areNotificationsEnabled() }
+    val alertSettings = {
+        context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
+    }
+    // Alerts need Android's yes (13+). Asked once, on first open; after that the banner leads to the phone's settings.
+    val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        repo.markNotificationsAsked()
+        alertsAllowed = ok
+    }
     LaunchedEffect(Unit) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && repo.shouldAskNotifications()) {
-            notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && repo.shouldAskNotifications()) notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
     }
     val view = state.view
     val cooking = running(view?.phase)
@@ -116,502 +138,186 @@ fun DashboardScreen(state: UiState, repo: GrillRepository, onLogin: () -> Unit, 
         cooking -> Stage.COOKING
         // A start in flight: show it starting instead of the planner snapping back for a few seconds.
         state.startingSince != null -> Stage.STARTING
+        view != null && state.lastCook != null -> Stage.FINISHED
         view != null -> Stage.READY
         else -> Stage.NONE
     }
     val probes = probeEntries(state)
-    val planner = remember { PlannerState(state.lastRequest, null, editing = false) }
-    var editPlanner by remember { mutableStateOf<PlannerState?>(null) }
-    var confirm by rememberSaveable { mutableStateOf<String?>(null) } // "start" | "update"
-    LaunchedEffect(cooking) { if (!cooking) editPlanner = null }
+    val planner = remember { PlannerState(state.lastPlan?.request, null, editing = false, targetC = state.lastPlan?.targetC) }
+    var change by remember { mutableStateOf<PlannerState?>(null) }
+    var sheet by rememberSaveable { mutableStateOf<String?>(null) } // "ignite" | "sensors" | "stop"
+    LaunchedEffect(cooking) { if (!cooking) change = null }
+    fun openChange(field: PlanField, more: Int) {
+        change = PlannerState(repo.currentRequest(), state.autoStop, editing = true).also {
+            it.focus = field
+            if (more > 0 && !it.blind) it.mins += more
+        }
+    }
+    // A notification's button lands here: stop asks, the others open the change on the right number.
+    LaunchedEffect(open, cooking) {
+        when (open) {
+            Notifier.OPEN_STOP -> { sheet = "stop"; onOpened() }
+            Notifier.OPEN_CHANGE -> if (cooking) { openChange(PlanField.HEAT, 0); onOpened() }
+            Notifier.OPEN_TIME -> if (cooking) { openChange(PlanField.END, 5); onOpened() }
+        }
+    }
 
     CommandFeedback(state.command, snackbar)
     val autoStopped = stringResource(R.string.auto_stopped)
-    LaunchedEffect(state.autoStoppedAt) { if (state.autoStoppedAt != null) snackbar.showSnackbar(autoStopped) }
+    LaunchedEffect(state.lastAutoStop) { if (state.lastAutoStop != null) snackbar.showSnackbar(autoStopped) }
     val unconfirmed = stringResource(R.string.start_unconfirmed)
     LaunchedEffect(state.startUnconfirmedAt) { if (state.startUnconfirmedAt != null) snackbar.showSnackbar(unconfirmed) }
 
-    HeatBackground(view?.phase?.heating == true) {
+    val plan = planner.request(probes)
+    val planStop = planner.autoStop(probes, state.carryoverC)
+    val planLine = planLine(plan, planStop, probes, state.unitsF)
+    val panel = PanelPlan(
+        mode = plan.mode,
+        heat = if (plan.mode == CookMode.GRILL) listOf("LO", "MED", "HI")[(plan.temp - 1).coerceIn(0, 2)] else "${plan.temp}",
+        time = clockDigits((plan.seconds + 59) / 60),
+        smoke = plan.smoke,
+    )
+
+    Sky(skyMood(state)) {
         Scaffold(
             containerColor = Color.Transparent,
-            snackbarHost = { SnackbarHost(snackbar) },
-            bottomBar = { ActionBar(state, repo, stage, onIgnite = { confirm = "start" }) },
+            snackbarHost = {
+                SnackbarHost(snackbar) { Snackbar(it, shape = RoundedCornerShape(18.dp), containerColor = G.lcd, contentColor = G.lcdInk) }
+            },
+            bottomBar = { ActionBar(state, repo, stage, planLine, onIgnite = { sheet = "ignite" }, onStop = { sheet = "stop" }) },
         ) { inner ->
-            Column(
-                Modifier
-                    .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
-                    .padding(bottom = inner.calculateBottomPadding())
-                    .padding(horizontal = 16.dp),
-            ) {
-                // The header scrolls away with the page: nothing sits over the grill or the readings.
-                TopBar(state, repo, onSettings)
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Problems(
-                        state,
-                        onGrant = { permissions.launch(BeaconScanner.permissions()) },
-                        onEnableBluetooth = { enableBt.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)) },
-                        onLogin = onLogin,
-                        onSettings = onSettings,
-                    )
-                    GrillHero(view, state.unitsF, state.canWake, plan = panelPlan(planner, probes))
-                    AnimatedVisibility(state.waitingForLid) { LidBanner() }
-                    if (view != null) HeatCard(state, view, onSkip = repo::skipPreheat)
-                    // The grill and its heat card stay put; only what's under them changes.
-                    AnimatedContent(
-                        targetState = stage,
-                        transitionSpec = {
-                            (fadeIn(tween(220)) + slideInVertically(tween(220)) { it / 10 }) togetherWith fadeOut(tween(120)) using SizeTransform(clip = false)
-                        },
-                        label = "stage",
-                    ) { s ->
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            BoxWithConstraints(Modifier.fillMaxSize().padding(bottom = inner.calculateBottomPadding())) {
+                // Planning needs the room; a cook gives it back to the grill.
+                val stageHeight by animateDpAsState((maxHeight * (if (stage == Stage.READY) 0.335f else 0.36f)).coerceIn(210.dp, 330.dp), tween(420), label = "stage")
+                // The grill stays put while what's under it scrolls; on a short screen it all scrolls together.
+                val pinned = maxHeight >= 620.dp
+                val scroll = rememberScrollState()
+                val scene: @Composable () -> Unit = {
+                    TopBar(state, repo, onSettings, onStop = { sheet = "stop" })
+                    GrillStage(state, plan = panel.takeIf { stage == Stage.READY || stage == Stage.STARTING }, probes, modifier = Modifier.height(stageHeight), onSensors = { sheet = "sensors" })
+                    Headline(state, Modifier.padding(horizontal = 20.dp).padding(top = 2.dp, bottom = 8.dp))
+                }
+                Column(if (pinned) Modifier.fillMaxSize() else Modifier.fillMaxSize().verticalScroll(scroll)) {
+                    scene()
+                    Column(
+                        (if (pinned) Modifier.weight(1f).fadingEdges(scroll).verticalScroll(scroll) else Modifier)
+                            .padding(horizontal = 16.dp).padding(top = 4.dp, bottom = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Problems(
+                            state, alertsAllowed,
+                            onGrant = { permissions.launch(BeaconScanner.permissions()) },
+                            onEnableBluetooth = { enableBt.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE)) },
+                            onLogin = onLogin, onSettings = onSettings, onAlerts = alertSettings,
+                        )
+                        AnimatedContent(
+                            targetState = stage,
+                            transitionSpec = {
+                                (fadeIn(tween(260)) + slideInVertically(tween(260)) { it / 12 }) togetherWith fadeOut(tween(120)) using SizeTransform(clip = false)
+                            },
+                            label = "stage",
+                        ) { s ->
                             when (s) {
-                                Stage.STARTING -> StartingCard(state, onCancel = repo::cancelStart, summary = heatSummary(planner.request(probes), state.unitsF) + " · " + finishSummary(planner.request(probes), planner.autoStop(probes, state.carryoverC), probes, state.unitsF))
-                                Stage.COOKING -> if (view != null) CookingNow(
-                                    state, view, probes, editPlanner,
-                                    onEdit = { field ->
-                                        editPlanner = if (editPlanner != null && field == null) null
-                                        else (editPlanner ?: PlannerState(repo.currentRequest(), state.autoStop, editing = true)).also { it.focus = field ?: it.focus }
-                                    },
-                                    onUpdate = { confirm = "update" },
-                                )
-                                Stage.READY -> {
-                                    state.lastCook?.let { FinishedCard(it, state, probes, onClose = repo::dismissLastCook) }
-                                    // Only probes that are plugged in; adding a Tempwise lives in settings.
-                                    probes.filter { it.tempC != null }.takeIf { it.isNotEmpty() }?.let { ProbeStrip(it, state.unitsF, onAddThermometer = null) }
-                                    Card(padding = 14) {
-                                        Text(stringResource(R.string.choose_program), style = MaterialTheme.typography.labelLarge, color = G.textSecondary, modifier = Modifier.padding(start = 2.dp, bottom = 8.dp))
-                                        CookPlanner(planner, probes, state.unitsF, state.carryoverC)
-                                    }
+                                Stage.COOKING -> if (view != null) CookingPanel(state, view, probes, onSkip = repo::skipPreheat, onChange = ::openChange, onSensors = { sheet = "sensors" })
+                                Stage.STARTING -> StartingPanel(state, planLine, onCancel = repo::cancelStart)
+                                Stage.FINISHED -> Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    state.lastCook?.let { FinishedPanel(it, state, probes, onCarryover = repo::setCarryover, onClose = repo::dismissLastCook) }
+                                    CurveCard(state, probes)
                                 }
+                                Stage.READY -> CookPlanner(planner, probes, state.unitsF, state.carryoverC)
                                 Stage.NONE -> Unit
                             }
                         }
                     }
-                    VSpace(8)
                 }
             }
-            // Content scrolls under a see-through status bar: give the clock a ground to sit on.
-            Box(Modifier.fillMaxWidth().windowInsetsTopHeight(WindowInsets.statusBars).background(G.groundTop.copy(alpha = 0.92f)))
         }
     }
 
-    val haptics = LocalView.current
-    val edit = editPlanner
+    val edit = change
     when {
-        confirm == "start" -> CookConfirmDialog(
-            planner.request(probes), planner.autoStop(probes, state.carryoverC), probes, state.unitsF, editing = false,
-            onConfirm = {
+        edit != null -> ChangeSheet(
+            edit, state, probes,
+            onUpdate = {
                 haptics.haptic(Haptic.Confirm)
-                confirm = null
-                repo.startCook(planner.request(probes), planner.autoStop(probes, state.carryoverC))
+                repo.updateCook(edit.request(probes, repo.currentRequest()?.seconds), edit.autoStop(probes, state.carryoverC))
+                change = null
             },
-            onDismiss = { confirm = null },
+            onDismiss = { change = null },
         )
-        confirm == "update" && edit != null -> CookConfirmDialog(
-            edit.request(probes), edit.autoStop(probes, state.carryoverC), probes, state.unitsF, editing = true,
-            onConfirm = {
-                haptics.haptic(Haptic.Confirm)
-                confirm = null
-                repo.updateCook(edit.request(probes), edit.autoStop(probes, state.carryoverC))
-                editPlanner = null
-            },
-            onDismiss = { confirm = null },
+        sheet == "ignite" -> IgniteSheet(
+            state, plan, planStop, probes, alertsOn = alertsAllowed && state.notify,
+            onFixAlerts = { if (!state.notify) repo.setNotify(true); if (!alertsAllowed) alertSettings() },
+            onIgnite = { sheet = null; repo.startCook(plan, planStop) },
+            onDismiss = { sheet = null },
         )
+        sheet == "sensors" -> SensorsSheet(state, probes) { sheet = null }
+        sheet == "stop" -> StopDialog(onStop = { sheet = null; haptics.haptic(Haptic.Confirm); repo.stopByOwner() }, onDismiss = { sheet = null })
     }
 }
 
-/**
- * Every probe the app can read, named so it's obvious which is which: the wireless Tempwise probes
- * by colour (white, black; first, since they're the ones in use), then the grill's wired ports as
- * internal 1 and 2. Probes in the base or unplugged carry no reading and stay out of the lists.
- */
-@Composable
-fun probeEntries(state: UiState): List<ProbeEntry> {
-    val ext = state.external?.let { e ->
-        val reading = e.reading?.takeIf { e.connected }
-        (0..1).map { i ->
-            val key = "ext$i"
-            ProbeEntry(key, externalName(state, i), reading?.probesC?.getOrNull(i), state.autoStop?.takeIf { it.probeKey == key }?.targetC, Source.BLE)
-        }
-    }.orEmpty()
-    val ninja = (0..1).map { i ->
-        val p = state.view?.probes?.getOrNull(i)
-        val key = "ninja$i"
-        ProbeEntry(key, stringResource(R.string.probe_n, i + 1), p?.tempC, state.autoStop?.takeIf { it.probeKey == key }?.targetC ?: p?.targetC, p?.source)
+/** What scrolls under the grill fades out at its edges instead of being cut. */
+fun Modifier.fadingEdges(scroll: ScrollState): Modifier = this
+    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+    .drawWithContent {
+        drawContent()
+        val top = minOf(scroll.value.toFloat(), 18.dp.toPx())
+        val bottom = minOf((scroll.maxValue - scroll.value).toFloat(), 22.dp.toPx())
+        if (top > 0f) drawRect(Brush.verticalGradient(listOf(Color.Transparent, Color.Black), 0f, top), blendMode = BlendMode.DstIn)
+        if (bottom > 0f) drawRect(Brush.verticalGradient(listOf(Color.Black, Color.Transparent), size.height - bottom, size.height), blendMode = BlendMode.DstIn)
     }
-    return ext + ninja
-}
-
-/** Slot [i] of the Tempwise base by its colour, as the owner set it. */
-@Composable
-fun externalName(state: UiState, i: Int): String =
-    stringResource(if ((i == 0) == state.extWhiteFirst) R.string.probe_white else R.string.probe_black)
-
-/** What the photo's display shows while the grill waits: the program being put together. */
-@Composable
-private fun panelPlan(p: PlannerState, probes: List<ProbeEntry>): PanelPlan {
-    val r = p.request(probes)
-    return PanelPlan(
-        mode = r.mode,
-        heat = if (r.mode == CookMode.GRILL) listOf("LO", "MED", "HI")[(r.temp - 1).coerceIn(0, 2)] else "${r.temp}",
-        time = ((r.seconds + 59) / 60).let { m -> "%d:%02d".format(m / 60, m % 60) },
-        smoke = r.smoke,
-    )
-}
-
-/** Grill mode's target in °C even when a channel reports the level (1–3). */
-private fun setpointC(view: GrillView): Int? {
-    val sp = view.setpoint ?: return null
-    return if (view.mode == CookMode.GRILL && sp in 1..3) CookSpecs.GRILL_LEVEL_C[sp - 1] else sp
-}
-
-// ------------------------------------------------------------------ heat card
-
-/**
- * The grill's own sensors, always under the photo in a fixed order, so nothing jumps: the grill
- * sensor the panel heats to (live over Bluetooth too), the air and the smoke box (cloud only, "—"
- * without fresh data; the smoke box reads without pellets too, so it's muted unless Woodfire is on).
- * While the grill warms up the card grows: the grill is the big number, with the bar and the skip.
- */
-@Composable
-private fun HeatCard(state: UiState, view: GrillView, onSkip: () -> Unit) {
-    val warming = view.phase == CookPhase.PREHEAT || view.phase == CookPhase.IGNITION
-    AnimatedContent(
-        targetState = warming,
-        transitionSpec = { fadeIn(tween(220)) togetherWith fadeOut(tween(140)) using SizeTransform(clip = false) },
-        label = "heat",
-    ) { big ->
-        if (big) WarmingPanel(state, view, onSkip) else HeatTiles(state, view)
-    }
-}
-
-/**
- * The grill's heat in one quiet line under the photo, the way it was: the grill always (its target
- * beside it while cooking), the air once the cloud reports it, the smoke box only with Woodfire on.
- */
-@Composable
-private fun HeatTiles(state: UiState, view: GrillView) {
-    val f = state.unitsF
-    val target = setpointC(view)?.takeIf { running(view.phase) }
-    val cells = buildList {
-        add(Triple(stringResource(R.string.temp_grill), view.grillC, target?.let { "/" + temp(it.toDouble(), f, withUnit = false) }
-            ?: stringResource(R.string.cooling).takeIf { state.lastCook != null && (view.grillC ?: 0.0) > 50 }))
-        view.airC?.let { add(Triple(stringResource(R.string.temp_air), it, null)) }
-        view.smokeC?.takeIf { view.smoke == true }?.let { add(Triple(stringResource(R.string.temp_smoke), it, null)) }
-    }
-    Row(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(G.surface.copy(alpha = 0.62f)).padding(horizontal = 14.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.SpaceEvenly,
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        cells.forEachIndexed { i, (label, c, sub) ->
-            if (i > 0) Box(Modifier.size(4.dp).clip(CircleShape).background(G.textMuted.copy(alpha = 0.5f)))
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text(label, style = MaterialTheme.typography.labelSmall, color = G.textSecondary, maxLines = 1)
-                Row(verticalAlignment = Alignment.Bottom) {
-                    RollingNumber(temp(c, f), c?.toInt(), MaterialTheme.typography.titleLarge.merge(Numeric), G.text)
-                    if (sub != null) Text(" " + sub, style = MaterialTheme.typography.labelMedium.merge(Numeric), color = G.textMuted, modifier = Modifier.padding(bottom = 3.dp))
-                }
-            }
-        }
-    }
-}
-
-/** Preheat (or Woodfire ignition): the grill's climb to its target, with the skip right here. */
-@Composable
-private fun WarmingPanel(state: UiState, view: GrillView, onSkip: () -> Unit) {
-    val f = state.unitsF
-    val igniting = view.phase == CookPhase.IGNITION
-    val target = setpointC(view)
-    val busy = state.command is CommandStatus.Busy
-    Card(padding = 16) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                if (igniting) stringResource(R.string.igniting) else target?.let { stringResource(R.string.heating_to, temp(it.toDouble(), f, withUnit = false)) } ?: stringResource(R.string.preheat_title),
-                style = MaterialTheme.typography.titleMedium.merge(Numeric), color = G.text, modifier = Modifier.weight(1f),
-            )
-            state.preheatEtaSec?.let { s ->
-                Text(stringResource(R.string.eta_short, etaText(s)), style = MaterialTheme.typography.labelLarge, color = G.textSecondary)
-            }
-        }
-        RollingNumber(temp(view.grillC, f, withUnit = false), view.grillC?.toInt(), LiveNumeral, G.text)
-        VSpace(8)
-        val now = view.grillC
-        if (!igniting && now != null && target != null) {
-            val from = state.preheatFromC?.coerceAtMost(now) ?: 20.0
-            Bar(((now - from) / (target - from).coerceAtLeast(1.0)).toFloat().coerceIn(0f, 1f), G.heatFill)
-        } else {
-            LinearProgressIndicator(Modifier.fillMaxWidth(), color = G.heatFill, trackColor = G.track)
-        }
-        VSpace(12)
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            if (view.airC != null) {
-                MiniReading(stringResource(R.string.temp_air), view.airC, f)
-                Spacer(Modifier.width(14.dp))
-            }
-            if (view.smoke == true && view.smokeC != null) MiniReading(stringResource(R.string.temp_smoke), view.smokeC, f)
-            Spacer(Modifier.weight(1f))
-            FilledTonalButton(
-                onClick = onSkip, enabled = state.canControl && !busy,
-                shape = RoundedCornerShape(14.dp), modifier = Modifier.heightIn(min = 44.dp),
-            ) {
-                Icon(painterResource(R.drawable.ic_skip), contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
-                Text(stringResource(if (igniting) R.string.skip_ignition else R.string.skip_preheat))
-            }
-        }
-    }
-}
-
-@Composable
-private fun MiniReading(label: String, c: Double?, unitsF: Boolean) {
-    Column {
-        Text(label, style = MaterialTheme.typography.labelSmall, color = G.textSecondary)
-        Text(temp(c, unitsF), style = MaterialTheme.typography.titleSmall.merge(Numeric), color = if (c != null) G.text else G.textMuted)
-    }
-}
-
-// ------------------------------------------------------------------ cook under way
-
-@Composable
-private fun CookingNow(
-    state: UiState,
-    view: GrillView,
-    probes: List<ProbeEntry>,
-    editPlanner: PlannerState?,
-    onEdit: (PlanField?) -> Unit,
-    onUpdate: () -> Unit,
-) {
-    val f = state.unitsF
-    val warming = view.phase == CookPhase.PREHEAT || view.phase == CookPhase.IGNITION
-    val auto = state.autoStop
-    val lead = probes.firstOrNull { it.key == auto?.probeKey }
-        ?: probes.firstOrNull { it.tempC != null && it.targetC != null }
-    if (warming) {
-        // While the grill warms up its heat is the story; the meat waits in one quiet line.
-        Card(padding = 14) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                if (lead != null) {
-                    Text(lead.label, style = MaterialTheme.typography.labelLarge, color = G.textSecondary, modifier = Modifier.weight(1f))
-                    Text(temp(lead.tempC, f, withUnit = false), style = MaterialTheme.typography.headlineSmall.merge(Numeric), color = G.text)
-                    lead.targetC?.let {
-                        Text(" · " + stringResource(R.string.pull_at) + temp((it - state.carryoverC).toDouble(), f, withUnit = false), style = MaterialTheme.typography.bodyMedium.merge(Numeric), color = G.textSecondary)
-                    }
-                } else {
-                    Text(stringResource(R.string.time_title), style = MaterialTheme.typography.labelLarge, color = G.textSecondary, modifier = Modifier.weight(1f))
-                    Text(hm(((view.secondsSet ?: 0) + 59) / 60), style = MaterialTheme.typography.headlineSmall.merge(Numeric), color = G.text)
-                    Text(" · " + stringResource(R.string.timer_after_preheat), style = MaterialTheme.typography.bodyMedium, color = G.textSecondary)
-                }
-            }
-        }
-    } else {
-        if (lead != null) {
-            ProbeLiveCard(
-                lead, f, state.carryoverC,
-                etaSec = state.pullEtaSec?.takeIf { auto?.probeKey == lead.key },
-                doneness = lead.targetC?.let { donenessName(it) },
-                footer = auto?.let {
-                    stringResource(R.string.auto_stop_footer, temp(it.pullC.toDouble(), f, withUnit = false)) +
-                        (view.secondsLeft?.let { s -> " · " + stringResource(R.string.cap_footer, hm((s + 59) / 60)) } ?: "")
-                },
-            )
-        }
-        // A thermometer cook's timer is only its cap; a timed cook's is the whole story.
-        if (auto == null && view.secondsLeft != null) TimeCard(view.secondsLeft, view.secondsSet, state.nowMillis)
-    }
-    val others = probes.filter { it.key != lead?.key && it.tempC != null }
-    if (others.isNotEmpty()) ProbeStrip(others, f, onAddThermometer = null)
-    ChangeCard(state, probes, editPlanner, onEdit, onUpdate)
-}
-
-/**
- * Changes mid-cook look exactly like the start: the same readout cells, read-only until tapped;
- * a tap opens the planner in place with that number selected. Update stays off until something
- * actually changed.
- */
-@Composable
-private fun ChangeCard(state: UiState, probes: List<ProbeEntry>, editPlanner: PlannerState?, onEdit: (PlanField?) -> Unit, onUpdate: () -> Unit) {
-    Card(padding = 14) {
-        val p = editPlanner
-        if (p == null) {
-            // Closed: one quiet line. Nothing in it moves until the owner asks to change something.
-            Row(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable { onEdit(null) }.heightIn(min = 44.dp).padding(horizontal = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(painterResource(R.drawable.ic_edit), contentDescription = null, tint = G.primary, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(10.dp))
-                Text(stringResource(R.string.change_while_cooking), style = MaterialTheme.typography.titleSmall, color = G.text, modifier = Modifier.weight(1f))
-                Icon(painterResource(R.drawable.ic_chevron_down), contentDescription = null, tint = G.textMuted, modifier = Modifier.size(18.dp))
-            }
-        } else {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    stringResource(R.string.change_title, stringResource(p.mode.label())),
-                    style = MaterialTheme.typography.titleSmall, color = G.text, modifier = Modifier.weight(1f),
-                )
-                TextButton(onClick = { onEdit(null) }) { Text(stringResource(R.string.cancel)) }
-            }
-            VSpace(6)
-            CookPlanner(p, probes, state.unitsF, state.carryoverC)
-            VSpace(12)
-            Button(
-                onClick = onUpdate,
-                enabled = p.touched.isNotEmpty() && state.canControl && state.command !is CommandStatus.Busy,
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth().height(52.dp),
-            ) { Text(stringResource(R.string.cook_update), style = MaterialTheme.typography.titleMedium) }
-        }
-    }
-}
-
-/**
- * The grill holds the cook until its lid is shut, and says nothing else meanwhile: without this the
- * screen just spins. Loud on purpose, the one warning on the page.
- */
-@Composable
-private fun LidBanner() {
-    Row(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(G.heatContainer).padding(horizontal = 16.dp, vertical = 14.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Box(Modifier.size(40.dp).clip(CircleShape).background(G.heatFill), contentAlignment = Alignment.Center) {
-            Icon(painterResource(R.drawable.ic_lid), contentDescription = null, tint = Color.White, modifier = Modifier.size(22.dp))
-        }
-        Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f)) {
-            Text(stringResource(R.string.lid_open_title), style = MaterialTheme.typography.titleMedium, color = G.onHeatContainer)
-            Text(stringResource(R.string.lid_open_text), style = MaterialTheme.typography.bodyMedium, color = G.onHeatContainer)
-        }
-    }
-}
-
-/**
- * Between the tap and the grill's first report: what was sent, how long it has been, and, once the
- * grill is slow to answer, what to check and a way out instead of an endless spinner.
- */
-@Composable
-private fun StartingCard(state: UiState, summary: String, onCancel: () -> Unit) {
-    val sent = state.command is CommandStatus.Done
-    val elapsed = ((state.nowMillis - (state.startingSince ?: state.nowMillis)) / 1000).toInt().coerceAtLeast(0)
-    val slow = elapsed >= SLOW_START_S && !state.waitingForLid
-    Card(padding = 16) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            CircularProgressIndicator(Modifier.size(22.dp), color = if (state.waitingForLid) G.heatFill else G.primary, strokeWidth = 2.5.dp)
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Text(stringResource(if (sent) R.string.starting_waiting else R.string.starting_sending), style = MaterialTheme.typography.titleMedium, color = G.text)
-                Text(summary, style = MaterialTheme.typography.bodyMedium.merge(Numeric), color = G.textSecondary)
-            }
-            Text(stringResource(R.string.starting_elapsed, countdown(elapsed)), style = MaterialTheme.typography.labelMedium.merge(Numeric), color = G.textMuted)
-        }
-        VSpace(12)
-        LinearProgressIndicator(Modifier.fillMaxWidth(), color = if (state.waitingForLid) G.heatFill else G.primary, trackColor = G.track)
-        AnimatedVisibility(slow) {
-            Row(Modifier.padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                Icon(painterResource(R.drawable.ic_warning), contentDescription = null, tint = G.heat, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(8.dp))
-                Text(stringResource(R.string.starting_slow), style = MaterialTheme.typography.bodySmall, color = G.textSecondary, modifier = Modifier.weight(1f))
-                TextButton(onClick = onCancel, enabled = state.command !is CommandStatus.Busy) { Text(stringResource(R.string.starting_cancel)) }
-            }
-        }
-    }
-}
-
-/** Seconds without a word from the grill before the starting card says what to check. */
-private const val SLOW_START_S = 15
-
-/**
- * The end of a cook stays on screen until closed or the next start: what stopped it and when,
- * the meat now against the moment the heat stopped (its real rest-time climb), and how long it took.
- */
-@Composable
-private fun FinishedCard(c: CookSummary, state: UiState, probes: List<ProbeEntry>, onClose: () -> Unit) {
-    val f = state.unitsF
-    val clock = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(c.endedAt))
-    Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(G.okContainer).padding(16.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Icon(painterResource(R.drawable.ic_check), contentDescription = null, tint = G.onOkContainer, modifier = Modifier.size(20.dp))
-            Spacer(Modifier.width(8.dp))
-            Text(
-                when (c.reason) {
-                    EndReason.AUTO_STOP -> stringResource(R.string.finished_auto, temp(c.pullC?.toDouble(), f, withUnit = false), ltr(clock))
-                    EndReason.MANUAL -> stringResource(R.string.finished_manual, ltr(clock))
-                    EndReason.FINISHED -> stringResource(R.string.finished_done, ltr(clock))
-                },
-                style = MaterialTheme.typography.titleMedium.merge(Numeric), color = G.onOkContainer,
-            )
-        }
-        val probe = probes.firstOrNull { it.key == c.probeKey }
-        if (probe != null) {
-            VSpace(10)
-            Row {
-                Text(stringResource(R.string.probe_now, probe.label), style = MaterialTheme.typography.bodyMedium, color = G.onOkContainer, modifier = Modifier.weight(1f))
-                val rise = if (probe.tempC != null && c.probeAtEndC != null) probe.tempC - c.probeAtEndC else null
-                Text(
-                    temp(probe.tempC, f, withUnit = false) + (rise?.let { " · " + stringResource(if (it >= 0) R.string.rose_resting else R.string.fell_resting, ltr((if (it >= 0) "+" else "") + delta(it, f))) } ?: ""),
-                    style = MaterialTheme.typography.titleSmall.merge(Numeric), color = G.onOkContainer,
-                )
-            }
-        }
-        c.startedAt?.let { start ->
-            VSpace(6)
-            Row {
-                Text(stringResource(R.string.cook_time), style = MaterialTheme.typography.bodyMedium, color = G.onOkContainer, modifier = Modifier.weight(1f))
-                Text(hm(((c.endedAt - start) / 60_000).toInt()), style = MaterialTheme.typography.titleSmall.merge(Numeric), color = G.onOkContainer)
-            }
-        }
-        VSpace(10)
-        Box(
-            Modifier.fillMaxWidth().heightIn(min = 44.dp).clip(RoundedCornerShape(12.dp)).background(G.onOkContainer.copy(alpha = 0.12f)).clickable(onClick = onClose),
-            contentAlignment = Alignment.Center,
-        ) { Text(stringResource(R.string.close), style = MaterialTheme.typography.labelLarge, color = G.onOkContainer) }
-    }
-}
 
 // ------------------------------------------------------------------ top bar
 
 @Composable
-private fun TopBar(state: UiState, repo: GrillRepository, onSettings: () -> Unit) {
+private fun TopBar(state: UiState, repo: GrillRepository, onSettings: () -> Unit, onStop: () -> Unit) {
     Row(
-        Modifier.fillMaxWidth().statusBarsPadding().padding(start = 4.dp, top = 6.dp, bottom = 4.dp),
+        Modifier.fillMaxWidth().statusBarsPadding().padding(start = 20.dp, end = 16.dp, top = 6.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Wordmark(Modifier.weight(1f))
-        ConnectionButton(state, onRefresh = repo::refreshNow)
-        Spacer(Modifier.width(8.dp))
-        RoundControl(R.drawable.ic_settings, stringResource(R.string.settings), G.textSecondary, onClick = onSettings)
-        Spacer(Modifier.width(8.dp))
-        PowerButton(state, repo)
+        Dock(state, repo, onSettings, onStop)
     }
 }
 
-/** "Ninja" heavy in the hood's blue, "Grill" light: a wordmark rather than a label. */
+/**
+ * The top's controls as one piece of glass, like the grill's own strip of keys: how the app hears
+ * the grill (tap for the details), settings, and the power button, which wears the grill's state.
+ */
 @Composable
-private fun Wordmark(modifier: Modifier) {
-    val ink = androidx.compose.ui.graphics.Brush.linearGradient(listOf(G.primaryHi, G.primary))
+private fun Dock(state: UiState, repo: GrillRepository, onSettings: () -> Unit, onStop: () -> Unit) {
+    Row(Modifier.height(46.dp).glass(CircleShape), verticalAlignment = Alignment.CenterVertically) {
+        LinkSegment(state, onRefresh = repo::refreshNow)
+        DockDivider()
+        DockButton(R.drawable.ic_settings, stringResource(R.string.settings), G.textSecondary, onClick = onSettings)
+        DockDivider()
+        PowerButton(state, repo, onStop)
+    }
+}
+
+@Composable
+private fun DockDivider() = Box(Modifier.width(1.dp).height(22.dp).background(G.track))
+
+@Composable
+private fun DockButton(icon: Int, description: String, tint: Color, onClick: () -> Unit) {
+    Box(
+        Modifier.fillMaxHeight().width(50.dp).clickable(role = Role.Button, onClickLabel = description, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) { Icon(painterResource(icon), contentDescription = description, tint = tint, modifier = Modifier.size(21.dp)) }
+}
+
+/** "Ninja" heavy, "Grill" light: a wordmark rather than a label. */
+@Composable
+fun Wordmark(modifier: Modifier, style: androidx.compose.ui.text.TextStyle = MaterialTheme.typography.headlineSmall) {
     Text(
-        androidx.compose.ui.text.buildAnnotatedString {
-            withStyle(androidx.compose.ui.text.SpanStyle(brush = ink, fontWeight = androidx.compose.ui.text.font.FontWeight.Black, letterSpacing = (-0.5).sp)) { append("Ninja") }
-            withStyle(androidx.compose.ui.text.SpanStyle(color = G.textSecondary, fontWeight = androidx.compose.ui.text.font.FontWeight.Light)) { append(" Grill") }
+        buildAnnotatedString {
+            withStyle(SpanStyle(fontWeight = FontWeight.Black, letterSpacing = (-0.5).sp)) { append("Ninja") }
+            withStyle(SpanStyle(fontWeight = FontWeight.Light)) { append(" Grill") }
         },
-        style = MaterialTheme.typography.headlineSmall,
+        style = style, color = G.text,
         modifier = modifier,
         maxLines = 1,
     )
-}
-
-/** A round raised button for the top bar. */
-@Composable
-private fun RoundControl(icon: Int, description: String, tint: Color, onClick: () -> Unit) {
-    val press = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
-    Box(
-        Modifier.size(44.dp).control(CircleShape, false, press)
-            .clickable(interactionSource = press, indication = androidx.compose.material3.ripple(), onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) { Icon(painterResource(icon), contentDescription = description, tint = tint, modifier = Modifier.size(20.dp)) }
 }
 
 /**
@@ -620,7 +326,7 @@ private fun RoundControl(icon: Int, description: String, tint: Color, onClick: (
  * command isn't known yet, and the panel sleeps by itself after ~10 idle minutes).
  */
 @Composable
-private fun PowerButton(state: UiState, repo: GrillRepository) {
+private fun PowerButton(state: UiState, repo: GrillRepository, onStop: () -> Unit) {
     val view = LocalView.current
     var dialog by remember { mutableStateOf<String?>(null) }
     val phase = state.view?.phase
@@ -629,16 +335,14 @@ private fun PowerButton(state: UiState, repo: GrillRepository) {
         running(phase) -> G.danger
         else -> G.ok
     }
-    RoundControl(R.drawable.ic_power, stringResource(R.string.power), tint) {
+    DockButton(R.drawable.ic_power, stringResource(R.string.power), tint) {
         view.haptic(Haptic.Tap)
-        dialog = when {
-            running(phase) -> "stop"
+        if (running(phase)) onStop() else dialog = when {
             state.canWake -> "wake"
             else -> "sleep"
         }
     }
     when (dialog) {
-        "stop" -> StopDialog(onStop = { dialog = null; view.haptic(Haptic.Confirm); repo.stopByOwner() }, onDismiss = { dialog = null })
         "wake" -> WakeDialog(onWake = { dialog = null; view.haptic(Haptic.Confirm); repo.wake() }, onDismiss = { dialog = null })
         "sleep" -> AlertDialog(
             onDismissRequest = { dialog = null },
@@ -652,30 +356,34 @@ private fun PowerButton(state: UiState, repo: GrillRepository) {
 }
 
 /**
- * Connection at a glance: a dot (green when the grill is heard, grey when off, pulsing while
- * searching) and the two channels lit when live. A tap opens the details; nothing stays on screen.
+ * Connection at a glance: the two channels, lit when live and breathing while the grill is still
+ * being looked for (the power button beside it says on or off). A tap opens the details.
  */
 @Composable
-private fun ConnectionButton(state: UiState, onRefresh: () -> Unit) {
+private fun LinkSegment(state: UiState, onRefresh: () -> Unit) {
     var open by remember { mutableStateOf(false) }
     val v = state.view
     val bleLive = v != null && Source.BLE in v.sources && state.channel != Channel.CLOUD
     val cloudLive = v?.cloudConnected == true && state.channel != Channel.BLE
+    val breath by rememberInfiniteTransition(label = "link").animateFloat(
+        1f, if (v == null) 0.35f else 1f, infiniteRepeatable(tween(900), RepeatMode.Reverse), label = "linkBreath",
+    )
     Box {
         Row(
-            Modifier.clip(CircleShape).background(if (open) G.primaryContainer else G.surface.copy(alpha = 0.7f))
-                .clickable { open = true }.heightIn(min = 44.dp).padding(horizontal = 12.dp),
+            Modifier.fillMaxHeight().background(if (open) G.primaryContainer else Color.Transparent)
+                .clickable(onClickLabel = stringResource(R.string.conn_card_title)) { open = true }
+                .padding(start = 15.dp, end = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            when {
-                v == null -> Dot(G.textMuted, 8, pulsing = true)
-                v.phase == CookPhase.OFF -> Dot(G.textMuted, 8)
-                else -> Dot(G.ok, 8)
-            }
-            Spacer(Modifier.width(7.dp))
-            Icon(painterResource(R.drawable.ic_bluetooth), contentDescription = stringResource(R.string.source_ble), tint = if (bleLive) G.ble else G.textMuted, modifier = Modifier.size(17.dp))
-            Spacer(Modifier.width(3.dp))
-            Icon(painterResource(R.drawable.ic_cloud), contentDescription = stringResource(R.string.source_cloud), tint = if (cloudLive) G.cloud else G.textMuted, modifier = Modifier.size(17.dp))
+            Icon(
+                painterResource(R.drawable.ic_bluetooth), contentDescription = stringResource(R.string.source_ble),
+                tint = if (bleLive) G.ble else G.textMuted, modifier = Modifier.size(19.dp).graphicsLayer { alpha = breath },
+            )
+            Spacer(Modifier.width(5.dp))
+            Icon(
+                painterResource(R.drawable.ic_cloud), contentDescription = stringResource(R.string.source_cloud),
+                tint = if (cloudLive) G.cloud else G.textMuted, modifier = Modifier.size(19.dp).graphicsLayer { alpha = breath },
+            )
         }
         DropdownMenu(
             expanded = open,
@@ -763,7 +471,8 @@ private fun ConnLine(icon: Int, tint: Color, title: String, subtitle: String, li
  * is the one real problem, and says so.
  */
 @Composable
-private fun Problems(state: UiState, onGrant: () -> Unit, onEnableBluetooth: () -> Unit, onLogin: () -> Unit, onSettings: () -> Unit) {
+private fun Problems(state: UiState, alertsAllowed: Boolean, onGrant: () -> Unit, onEnableBluetooth: () -> Unit, onLogin: () -> Unit, onSettings: () -> Unit, onAlerts: () -> Unit) {
+    if (state.notify && !alertsAllowed) Banner(stringResource(R.string.alerts_blocked), stringResource(R.string.enable_bt), onAlerts)
     if (state.demo) return
     val cloudCarries = state.channel == Channel.AUTO && state.loggedIn && state.view?.cloudConnected == true
     if (state.channel != Channel.CLOUD) {
@@ -789,8 +498,8 @@ private fun Problems(state: UiState, onGrant: () -> Unit, onEnableBluetooth: () 
 private fun Banner(text: String, action: String?, onAction: (() -> Unit)?, error: Boolean = false, info: Boolean = false) {
     val bg = when {
         error -> G.dangerContainer
-        info -> G.surface.copy(alpha = 0.8f)
-        else -> G.primaryContainer
+        info -> G.glass
+                else -> G.primaryContainer
     }
     val fg = when {
         error -> G.onDangerContainer
@@ -798,7 +507,7 @@ private fun Banner(text: String, action: String?, onAction: (() -> Unit)?, error
         else -> G.onPrimaryContainer
     }
     Row(
-        Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(bg).padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp).heightIn(min = 48.dp),
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(bg).padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp).heightIn(min = 48.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(painterResource(if (info) R.drawable.ic_bluetooth else R.drawable.ic_warning), contentDescription = null, tint = fg, modifier = Modifier.size(18.dp))
@@ -813,81 +522,90 @@ private fun Banner(text: String, action: String?, onAction: (() -> Unit)?, error
 /**
  * The bottom bar, always under the thumb, one action at a time. Cooking (or a start the grill has
  * taken): Stop, asks once. Sending a start: a busy button. Ready: light the grill with the plan
- * above (asks once). Panel off: switch it on (asks once). Unheard: the reason, no button.
+ * above. Panel off: switch it on (asks once). Unheard: the reason, no button.
  */
 @Composable
-private fun ActionBar(state: UiState, repo: GrillRepository, stage: Stage, onIgnite: () -> Unit) {
+private fun ActionBar(state: UiState, repo: GrillRepository, stage: Stage, planLine: String, onIgnite: () -> Unit, onStop: () -> Unit) {
     val phase = state.view?.phase
     val busy = state.command is CommandStatus.Busy
     val view = LocalView.current
-    var confirmStop by remember { mutableStateOf(false) }
     var confirmWake by remember { mutableStateOf(false) }
-    if (confirmStop) {
-        StopDialog(
-            onStop = { confirmStop = false; view.haptic(Haptic.Confirm); repo.stopByOwner() },
-            onDismiss = { confirmStop = false },
-        )
-    }
     if (confirmWake) {
         WakeDialog(
             onWake = { confirmWake = false; view.haptic(Haptic.Confirm); repo.wake() },
             onDismiss = { confirmWake = false },
         )
     }
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .background(G.bg.copy(alpha = 0.94f))
-            .navigationBarsPadding()
-            .padding(horizontal = 16.dp, vertical = 10.dp),
-    ) {
-        val startTaken = stage == Stage.STARTING && state.command is CommandStatus.Done
+    val shape = RoundedCornerShape(22.dp)
+    Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 16.dp).padding(top = 6.dp, bottom = 10.dp)) {
+        val startTaken = stage == Stage.STARTING && state.command !is CommandStatus.Busy
         when {
             stage == Stage.COOKING || startTaken -> Button(
-                onClick = { view.haptic(Haptic.Tap); confirmStop = true },
+                onClick = { view.haptic(Haptic.Tap); onStop() },
                 enabled = state.canControl || startTaken,
-                shape = RoundedCornerShape(16.dp),
+                shape = shape,
                 colors = ButtonDefaults.buttonColors(containerColor = G.danger, contentColor = G.onDanger),
-                modifier = Modifier.fillMaxWidth().height(56.dp),
+                modifier = Modifier.fillMaxWidth().height(60.dp),
             ) { BarLabel(R.drawable.ic_stop, stringResource(R.string.stop), busy) }
             stage == Stage.STARTING -> Button(
-                onClick = {}, enabled = false, shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth().height(56.dp),
+                onClick = {}, enabled = false, shape = shape, modifier = Modifier.fillMaxWidth().height(60.dp),
             ) { BarLabel(R.drawable.ic_play, stringResource(R.string.starting_sending), busy = true) }
-            state.canControl -> Button(
-                onClick = { view.haptic(Haptic.Tap); onIgnite() },
-                enabled = !busy,
-                shape = RoundedCornerShape(16.dp),
-                modifier = Modifier.fillMaxWidth().height(56.dp),
-            ) { BarLabel(R.drawable.ic_play, stringResource(R.string.ignite), busy) }
+            stage == Stage.FINISHED && state.canControl -> Button(
+                onClick = { view.haptic(Haptic.Tap); repo.dismissLastCook() }, shape = shape, modifier = Modifier.fillMaxWidth().height(60.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = G.primary, contentColor = G.onPrimary),
+            ) { BarLabel(R.drawable.ic_plus, stringResource(R.string.new_cook), busy = false) }
+            state.canControl -> IgniteButton(planLine, busy) { view.haptic(Haptic.Tap); onIgnite() }
             // Panel switched itself off: switch it back on from here, no trip to the grill.
             state.canWake -> {
-                val press = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+                val press = remember { MutableInteractionSource() }
                 Row(
-                    Modifier.fillMaxWidth().height(56.dp).control(RoundedCornerShape(16.dp), false, press, enabled = !busy)
-                        .clickable(interactionSource = press, indication = androidx.compose.material3.ripple(), enabled = !busy) { view.haptic(Haptic.Tap); confirmWake = true },
+                    Modifier.fillMaxWidth().height(60.dp).control(shape, false, press, enabled = !busy)
+                        .clickable(interactionSource = press, indication = ripple(), enabled = !busy) { view.haptic(Haptic.Tap); confirmWake = true },
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Box(Modifier.size(32.dp).clip(CircleShape).background(G.danger.copy(alpha = 0.14f)), contentAlignment = Alignment.Center) {
-                        if (busy) CircularProgressIndicator(Modifier.size(18.dp), color = G.danger, strokeWidth = 2.dp)
-                        else Icon(painterResource(R.drawable.ic_power), contentDescription = null, tint = G.danger, modifier = Modifier.size(18.dp))
-                    }
+                    if (busy) CircularProgressIndicator(Modifier.size(22.dp), color = G.primary, strokeWidth = 2.5.dp)
+                    else Icon(painterResource(R.drawable.ic_power), contentDescription = null, tint = G.primary, modifier = Modifier.size(24.dp))
                     Spacer(Modifier.width(12.dp))
-                    Text(stringResource(R.string.wake), style = MaterialTheme.typography.titleMedium, color = G.danger)
+                    Text(stringResource(R.string.wake), style = MaterialTheme.typography.titleMedium, color = G.primary)
                 }
             }
             else -> Row(
-                Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(G.surfaceAlt).heightIn(min = 56.dp).padding(horizontal = 16.dp),
+                Modifier.fillMaxWidth().glass(shape).heightIn(min = 60.dp).padding(horizontal = 18.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(painterResource(R.drawable.ic_warning), contentDescription = null, tint = G.textMuted, modifier = Modifier.size(18.dp))
+                Icon(painterResource(R.drawable.ic_warning), contentDescription = null, tint = G.textSecondary, modifier = Modifier.size(20.dp))
                 Spacer(Modifier.width(10.dp))
                 Text(
                     stringResource(if (phase == CookPhase.OFF) R.string.action_off else R.string.action_unreachable),
-                    style = MaterialTheme.typography.bodyMedium, color = G.textSecondary,
+                    style = MaterialTheme.typography.bodyLarge, color = G.text,
                 )
             }
         }
+    }
+}
+
+/** The way to the fire: what will be lit is written on it. */
+@Composable
+private fun IgniteButton(planLine: String, busy: Boolean, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(22.dp)
+    val press = remember { MutableInteractionSource() }
+    Row(
+        Modifier.fillMaxWidth().height(64.dp)
+            .shadow(8.dp, shape, ambientColor = G.igniteBottom.copy(alpha = 0.4f), spotColor = G.igniteBottom.copy(alpha = 0.5f))
+            .clip(shape).background(Brush.verticalGradient(listOf(G.igniteTop, G.igniteBottom)))
+            .clickable(interactionSource = press, indication = ripple(color = Color.White), enabled = !busy, onClick = onClick)
+            .padding(horizontal = 20.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (busy) CircularProgressIndicator(Modifier.size(26.dp), color = Color.White, strokeWidth = 2.5.dp)
+        else Icon(painterResource(R.drawable.ic_flame), contentDescription = null, tint = Color.White, modifier = Modifier.size(28.dp))
+        Spacer(Modifier.width(14.dp))
+        Column(Modifier.weight(1f)) {
+            Text(stringResource(R.string.ignite), style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold), color = Color.White, maxLines = 1)
+            Text(planLine, style = MaterialTheme.typography.bodyMedium.merge(Numeric), color = Color.White, maxLines = 1)
+        }
+        Icon(painterResource(R.drawable.ic_chevron_end), contentDescription = null, tint = Color.White, modifier = Modifier.size(22.dp))
     }
 }
 
@@ -926,7 +644,7 @@ private fun StopDialog(onStop: () -> Unit, onDismiss: () -> Unit) {
 @Composable
 private fun BarLabel(icon: Int, label: String, busy: Boolean) {
     if (busy) {
-        CircularProgressIndicator(Modifier.size(20.dp), color = androidx.compose.material3.LocalContentColor.current, strokeWidth = 2.dp)
+        CircularProgressIndicator(Modifier.size(20.dp), color = LocalContentColor.current, strokeWidth = 2.dp)
     } else {
         Icon(painterResource(icon), contentDescription = null, modifier = Modifier.size(20.dp))
     }
@@ -938,7 +656,7 @@ private fun BarLabel(icon: Int, label: String, busy: Boolean) {
 @Composable
 private fun CommandFeedback(command: CommandStatus?, host: SnackbarHostState) {
     val view = LocalView.current
-    val done = (command as? CommandStatus.Done)?.takeIf { it.kind != com.example.mygrill.data.CommandKind.START }?.let {
+    val done = (command as? CommandStatus.Done)?.takeIf { it.kind != CommandKind.START }?.let {
         stringResource(R.string.cmd_done_via, stringResource(if (it.via == Source.BLE) R.string.source_ble else R.string.source_cloud))
     }
     val failed = (command as? CommandStatus.Failed)?.let { stringResource(R.string.cmd_failed, it.message) }

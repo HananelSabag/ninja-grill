@@ -28,6 +28,8 @@ data class GrillView(
     val rssi: Int?,
     val model: String?,
     val serial: String?,
+    /** The grill's own fault code (cloud only); 0 or null when it has none. */
+    val error: Int? = null,
 )
 
 /** The grill's own state reply to our last BLE command, and when it came. */
@@ -38,6 +40,8 @@ object Merge {
     const val BEACON_FRESH_MS = 30_000L
     /** Cloud telemetry older than this (while the grill idles) is a stale cache, not live data. */
     const val CLOUD_LIVE_MS = 5 * 60_000L
+    /** Right after our own command the grill's reply to it is newer than anything the cloud has. */
+    const val GATT_FIRST_MS = 15_000L
 
     /**
      * The beacon is the live truth for phase, prompt, lid and probe temperatures whenever it's heard;
@@ -93,7 +97,8 @@ object Merge {
 
         // Without the cloud (BLE only), the reply to our own last command still tells mode, target
         // and time; its countdown runs on from when it arrived (the timer only runs once cooking).
-        val snap = gatt?.takeIf { !cloudLive && it.state.active && phase.heating }
+        val fresh = gatt != null && nowMillis - gatt.atMillis < GATT_FIRST_MS
+        val snap = gatt?.takeIf { (!cloudLive || fresh) && it.state.active && phase.heating }
         val g = snap?.state
         val gattLeft = snap?.let {
             val elapsed = if (phase == CookPhase.COOKING) ((nowMillis - it.atMillis) / 1000).toInt() else 0
@@ -105,10 +110,10 @@ object Merge {
             phase = phase,
             prompt = if (b != null) b.prompt else c?.prompt?.takeIf { cloudLive },
             lidOpen = b?.lidOpen ?: c?.lidOpen?.takeIf { cloudLive },
-            mode = c?.mode?.takeIf { cloudLive } ?: g?.mode,
-            setpoint = c?.setpoint?.takeIf { cloudLive && phase.heating } ?: g?.setpoint,
-            secondsSet = c?.secondsSet?.takeIf { cloudLive } ?: g?.secondsSet,
-            secondsLeft = secondsLeft?.takeIf { cloudLive && phase.heating } ?: gattLeft,
+            mode = g?.mode.takeIf { fresh } ?: c?.mode?.takeIf { cloudLive } ?: g?.mode,
+            setpoint = g?.setpoint.takeIf { fresh } ?: c?.setpoint?.takeIf { cloudLive && phase.heating } ?: g?.setpoint,
+            secondsSet = g?.secondsSet.takeIf { fresh } ?: c?.secondsSet?.takeIf { cloudLive } ?: g?.secondsSet,
+            secondsLeft = gattLeft.takeIf { fresh } ?: secondsLeft?.takeIf { cloudLive && phase.heating } ?: gattLeft,
             smoke = c?.smoke?.takeIf { cloudLive },
             grillC = cloudGrill ?: b?.grillC,
             grillApprox = cloudGrill == null && b?.grillC != null,
@@ -125,6 +130,7 @@ object Merge {
             rssi = c?.rssi,
             model = cloud?.model,
             serial = cloud?.serial,
+            error = c?.error?.takeIf { cloudLive },
         )
     }
 

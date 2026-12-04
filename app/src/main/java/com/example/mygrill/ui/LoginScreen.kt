@@ -97,7 +97,7 @@ fun LoginScreen(state: UiState, onLogin: (String, String) -> Unit, onSkip: (() -
         focusedTextColor = G.text, unfocusedTextColor = G.text,
     )
 
-    HeatBackground(heating = false) {
+    Sky(com.example.mygrill.ui.theme.SkyMood.DAY) {
         Column(
             Modifier
                 .fillMaxSize()
@@ -110,7 +110,7 @@ fun LoginScreen(state: UiState, onLogin: (String, String) -> Unit, onSkip: (() -
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Image(painterResource(R.drawable.grill_closed), contentDescription = null, modifier = Modifier.width(220.dp))
-            Text(stringResource(R.string.login_title), style = MaterialTheme.typography.headlineSmall, color = G.text, textAlign = TextAlign.Center)
+            Wordmark(Modifier, MaterialTheme.typography.headlineMedium)
             Text(stringResource(R.string.login_subtitle), style = MaterialTheme.typography.bodyLarge, color = G.textSecondary, textAlign = TextAlign.Center)
             if (onSkip != null) Needs()
             VSpace(4)

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -63,15 +64,13 @@ fun ThermometerFinder(repo: GrillRepository, onClose: () -> Unit) {
         onDispose { repo.pauseExternal(false) }
     }
 
-    HeatBackground(heating = false) {
+    Sky(com.example.mygrill.ui.theme.SkyMood.DAY) {
+        Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+        ScreenBar(stringResource(R.string.finder_title), onBack = { if (picked != null) picked = null else onClose() })
         Column(
-            Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing).padding(16.dp),
+            Modifier.fillMaxSize().padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(stringResource(R.string.finder_title), style = MaterialTheme.typography.headlineSmall, color = G.text, modifier = Modifier.weight(1f))
-                TextButton(onClick = { if (picked != null) picked = null else onClose() }) { Text(stringResource(R.string.back), color = G.textSecondary) }
-            }
             val device = picked
             if (device == null) {
                 // A Tempwise base broadcasts its readings: picking it is all it takes, no connection.
@@ -90,6 +89,7 @@ fun ThermometerFinder(repo: GrillRepository, onClose: () -> Unit) {
                 }
             }
         }
+        }
     }
 }
 
@@ -99,7 +99,11 @@ private fun DeviceList(repo: GrillRepository, onPick: (FoundDevice) -> Unit) {
     LaunchedEffect(Unit) {
         repo.explorer.scanAll().catch { }.collect { found[it.address] = it }
     }
-    Text(stringResource(R.string.finder_hint), style = MaterialTheme.typography.bodyMedium, color = G.textSecondary)
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Dot(G.primary, 9, pulsing = true)
+        androidx.compose.foundation.layout.Spacer(Modifier.padding(start = 10.dp))
+        Text(stringResource(R.string.finder_hint), style = MaterialTheme.typography.bodyMedium, color = G.textSecondary)
+    }
     val sorted = found.values.sortedWith(
         compareByDescending<FoundDevice> { Tempwise.looksLikeOne(it.name, it.serviceUuids) }.thenByDescending { it.rssi },
     )
@@ -109,18 +113,28 @@ private fun DeviceList(repo: GrillRepository, onPick: (FoundDevice) -> Unit) {
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(if (likely) G.primaryContainer else G.surface)
+                    .glass(RoundedCornerShape(18.dp), if (likely) G.glass else G.glassSoft)
                     .clickable { onPick(d) }
-                    .padding(14.dp),
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                androidx.compose.foundation.layout.Box(
+                    Modifier.size(40.dp).clip(RoundedCornerShape(13.dp))
+                        .background(if (likely) androidx.compose.ui.graphics.Brush.verticalGradient(listOf(G.lcdHi, G.lcd)) else androidx.compose.ui.graphics.SolidColor(G.surfaceAlt)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    androidx.compose.material3.Icon(
+                        androidx.compose.ui.res.painterResource(if (likely) R.drawable.ic_thermo else R.drawable.ic_bluetooth), contentDescription = null,
+                        tint = if (likely) G.lcdAccent else G.textMuted, modifier = Modifier.size(20.dp),
+                    )
+                }
+                androidx.compose.foundation.layout.Spacer(Modifier.padding(start = 12.dp))
                 Column(Modifier.weight(1f)) {
                     Text(d.name ?: stringResource(R.string.finder_unnamed), style = MaterialTheme.typography.titleMedium, color = G.text)
-                    Text(ltr(d.address), style = MaterialTheme.typography.bodySmall, color = G.textMuted)
                     if (likely) Text(stringResource(R.string.finder_likely), style = MaterialTheme.typography.labelMedium, color = G.primary)
+                    else Text(ltr(d.address), style = MaterialTheme.typography.bodySmall, color = G.textMuted)
                 }
-                Text(ltr("${d.rssi} dBm"), style = MaterialTheme.typography.bodyMedium, color = G.textSecondary)
+                Text(ltr("${d.rssi} dBm"), style = MaterialTheme.typography.labelMedium, color = G.textMuted)
             }
         }
     }

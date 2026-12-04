@@ -87,38 +87,6 @@ fun RollingNumber(text: String, numeric: Int?, style: TextStyle, color: Color, m
     ) { (t, _) -> Text(t, style = style, color = color, maxLines = 1) }
 }
 
-/** One number of the readout: caption, value, a line under it. Selected = it owns the control below. */
-@Composable
-fun RowScope.ReadoutCell(caption: String, value: String, numeric: Int?, sub: String, selected: Boolean, dot: Boolean = false, onClick: (() -> Unit)?) {
-    val shape = RoundedCornerShape(14.dp)
-    val press = remember { MutableInteractionSource() }
-    val caret = G.primary
-    Column(
-        Modifier
-            .weight(1f)
-            .heightIn(min = 84.dp)
-            .control(shape, selected, press, soft = true)
-            .then(if (onClick != null) Modifier.clickable(interactionSource = press, indication = ripple(), role = Role.Tab, onClick = onClick) else Modifier)
-            .drawBehind {
-                if (selected) {
-                    val w = 24.dp.toPx()
-                    drawRoundRect(caret, Offset((size.width - w) / 2, size.height - 4.dp.toPx()), Size(w, 3.dp.toPx()), CornerRadius(2.dp.toPx()))
-                }
-            }
-            .padding(horizontal = 10.dp, vertical = 8.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(caption, style = MaterialTheme.typography.labelMedium, color = G.textSecondary, maxLines = 1, modifier = Modifier.weight(1f, fill = false))
-            if (dot) {
-                Spacer(Modifier.width(4.dp))
-                Box(Modifier.size(6.dp).clip(CircleShape).background(G.primary))
-            }
-        }
-        RollingNumber(value, numeric, MaterialTheme.typography.headlineSmall.merge(Numeric), G.text)
-        Text(sub, style = MaterialTheme.typography.labelSmall, color = G.textSecondary, maxLines = 1)
-    }
-}
-
 /**
  * A wheel you spin with a thumb, like a phone's clock: the row in the middle band is the value.
  * Rows can carry a word (rare, medium-rare…) so presets live on the same wheel as every other
@@ -134,8 +102,8 @@ fun WheelPicker(
     marks: Map<Int, Color> = emptyMap(),
 ) {
     if (values.isEmpty()) return
-    val rowH = 44.dp
-    val visible = 5
+    val rowH = 46.dp
+    val visible = 3
     val view = LocalView.current
     val scope = rememberCoroutineScope()
     val start = values.indexOfFirst { it >= value }.let { if (it < 0) values.lastIndex else it }
@@ -164,7 +132,7 @@ fun WheelPicker(
         if (i >= 0 && i != centre && !state.isScrollInProgress) state.scrollToItem(i)
     }
     val band = RoundedCornerShape(14.dp)
-    Box(Modifier.fillMaxWidth().height(rowH * visible).clip(RoundedCornerShape(18.dp)).background(G.surfaceAlt)) {
+    Box(Modifier.fillMaxWidth().height(rowH * visible).glass(RoundedCornerShape(20.dp), G.glassSoft)) {
         Box(
             Modifier.align(Alignment.Center).fillMaxWidth().padding(horizontal = 6.dp).height(rowH)
                 .control(band, selected = true, interaction = remember { MutableInteractionSource() }),
@@ -182,7 +150,7 @@ fun WheelPicker(
                     Modifier
                         .fillMaxWidth()
                         .height(rowH)
-                        .graphicsLayer { alpha = when (d) { 0 -> 1f; 1 -> 0.62f; 2 -> 0.32f; else -> 0.15f } }
+                        .graphicsLayer { alpha = when (d) { 0 -> 1f; 1 -> 0.72f; else -> 0.3f } }
                         .clickable(interactionSource = null, indication = null) { scope.launch { state.animateScrollToItem(i) } },
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically,

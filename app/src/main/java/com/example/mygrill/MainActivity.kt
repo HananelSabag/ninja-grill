@@ -20,6 +20,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.mygrill.data.GrillRepository
 import com.example.mygrill.data.MonitorService
+import com.example.mygrill.data.Notifier
 import com.example.mygrill.ui.DashboardScreen
 import com.example.mygrill.ui.LoginScreen
 import com.example.mygrill.ui.SettingsScreen
@@ -29,11 +30,13 @@ import com.example.mygrill.ui.theme.isDark
 
 class MainActivity : ComponentActivity() {
     private val repo by lazy { GrillRepository.get(this) }
+    /** What a notification's button asked for, until the screen takes it. */
+    private var open by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        importDebugKey(intent)
+        readIntent(intent)
         setContent {
             val state by repo.state.collectAsStateWithLifecycle()
             val dark = isDark(state.themeMode)
@@ -46,13 +49,18 @@ class MainActivity : ComponentActivity() {
             }
             MyGrillTheme(dark) {
                 // The app speaks Hebrew whatever the phone's language, so lay it out right-to-left too.
-                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) { App(repo) }
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) { App(repo, open) { open = null } }
             }
         }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        readIntent(intent)
+    }
+
+    private fun readIntent(intent: Intent?) {
+        intent?.getStringExtra(Notifier.EXTRA_OPEN)?.let { open = it; intent.removeExtra(Notifier.EXTRA_OPEN) }
         importDebugKey(intent)
     }
 
@@ -72,9 +80,11 @@ class MainActivity : ComponentActivity() {
      */
     private fun importDebugKey(intent: Intent?) {
         if (!BuildConfig.DEBUG) return
-        // Debug only: a made-up grill to look at the screens (--es demo idle|preheat|cooking|timer|done|off|real).
+        // Debug only: a made-up grill to look at the screens (--es demo <Demo.names>|real),
+        // and one alert as that screen stands (--es alert STARTED|...|LIVE).
         intent?.getStringExtra(EXTRA_DEMO)?.let { repo.setDemo(it.takeIf { n -> n != "real" }); intent.removeExtra(EXTRA_DEMO) }
         intent?.getStringExtra(EXTRA_THEME)?.let { t -> runCatching { repo.setThemeMode(com.example.mygrill.data.ThemeMode.valueOf(t.uppercase())) }; intent.removeExtra(EXTRA_THEME) }
+        intent?.getStringExtra(EXTRA_ALERT)?.let { repo.previewAlert(it); intent.removeExtra(EXTRA_ALERT) }
         val bundle = intent?.getStringExtra(EXTRA_KEY) ?: return
         val error = repo.importKey(bundle, intent.getStringExtra(EXTRA_ADDRESS))
         intent.removeExtra(EXTRA_KEY)
@@ -87,15 +97,17 @@ class MainActivity : ComponentActivity() {
         const val EXTRA_ADDRESS = "grill_address"
         const val EXTRA_DEMO = "demo"
         const val EXTRA_THEME = "theme"
+        const val EXTRA_ALERT = "alert"
     }
 }
 
 private enum class Screen { HOME, SETTINGS, FINDER, LOGIN }
 
 @Composable
-private fun App(repo: GrillRepository) {
+private fun App(repo: GrillRepository, open: String?, onOpened: () -> Unit) {
     val state by repo.state.collectAsStateWithLifecycle()
     var screen by rememberSaveable { mutableStateOf(Screen.HOME) }
+    LaunchedEffect(open) { if (open != null) screen = Screen.HOME }
     LaunchedEffect(state.loggedIn) { if (state.loggedIn && screen == Screen.LOGIN) screen = Screen.HOME }
     if (!state.onboarded) {
         LoginScreen(state, repo::login, onSkip = repo::skipLogin, onClose = null)
@@ -103,10 +115,9 @@ private fun App(repo: GrillRepository) {
     }
     when (screen) {
         Screen.HOME -> DashboardScreen(
-            state, repo,
+            state, repo, open, onOpened,
             onLogin = { screen = Screen.LOGIN },
             onSettings = { screen = Screen.SETTINGS },
-            onFindThermometer = { screen = Screen.FINDER },
         )
         Screen.SETTINGS -> SettingsScreen(
             state, repo,

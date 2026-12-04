@@ -23,6 +23,9 @@ fun temp(c: Double?, unitsF: Boolean, withUnit: Boolean = true): String {
     return ltr(if (withUnit) "$v°${if (unitsF) "F" else "C"}" else "$v°")
 }
 
+/** Bare degrees, for places that lay out left to right by themselves. */
+fun degrees(c: Double, unitsF: Boolean): String = "${if (unitsF) (c * 9 / 5 + 32).roundToInt() else c.roundToInt()}°"
+
 /** A temperature difference: converts the step, not the point (no +32). */
 fun delta(c: Double, unitsF: Boolean): String {
     val v = if (unitsF) (c * 9 / 5).roundToInt() else c.roundToInt()
@@ -78,6 +81,22 @@ fun CookMode.label(): Int = when (this) {
     CookMode.DEHYDRATE -> R.string.mode_dehydrate
     CookMode.REHEAT -> R.string.mode_reheat
     CookMode.GRIDDLE -> R.string.mode_griddle
+}
+
+/** The same, short enough for seven in a row. */
+@StringRes
+fun CookMode.shortLabel(): Int = if (this == CookMode.AIR_CRISP) R.string.mode_air_short else label()
+
+/** What the mode is for, in a few words. */
+@StringRes
+fun CookMode.hint(): Int = when (this) {
+    CookMode.SMOKER -> R.string.hint_smoker
+    CookMode.AIR_CRISP -> R.string.hint_air
+    CookMode.BAKE -> R.string.hint_bake
+    CookMode.ROAST -> R.string.hint_roast
+    CookMode.DEHYDRATE -> R.string.hint_dehydrate
+    CookMode.REHEAT -> R.string.hint_reheat
+    else -> R.string.hint_grill
 }
 
 /** "AC000W012345678" -> "AC000W…678": enough to recognise, not to copy. */

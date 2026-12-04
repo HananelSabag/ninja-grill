@@ -10,28 +10,26 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Button
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -44,14 +42,24 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.mygrill.R
 import com.example.mygrill.core.CookMode
 import com.example.mygrill.core.CookRequest
@@ -71,7 +79,12 @@ enum class PlanField { HEAT, END, CAP, OPTIONS, MODE }
  * follows the probes until the owner picks: the first probe that reads, else the timer.
  */
 @Stable
-class PlannerState(initial: CookRequest?, initialAutoStop: AutoStop?, val editing: Boolean) {
+class PlannerState(initial: CookRequest?, initialAutoStop: AutoStop?, val editing: Boolean, targetC: Int? = null) {
+    /** What the cook was when the change began, to say what an update will really change. */
+    private val before: CookRequest? = initial.takeIf { editing }
+    private val beforeTarget: Int? = initialAutoStop?.targetC
+    /** Mid-cook with no idea what the grill is cooking: everything must be chosen, nothing assumed. */
+    val blind = editing && initial == null
     var mode by mutableStateOf(initial?.mode ?: CookMode.GRILL)
     private val temps = mutableStateMapOf<CookMode, Int>()
     private val minutes = mutableStateMapOf<CookMode, Int>()
@@ -80,7 +93,7 @@ class PlannerState(initial: CookRequest?, initialAutoStop: AutoStop?, val editin
     private var skip by mutableStateOf(false)
     /** "time", a probe key, or null: automatic. */
     private var sourceChoice by mutableStateOf(initialAutoStop?.probeKey ?: if (editing) "time" else null)
-    private var targetC by mutableIntStateOf(initialAutoStop?.targetC ?: 56)
+    private var targetC by mutableIntStateOf(initialAutoStop?.targetC ?: targetC ?: 56)
     /** The cell that owns the control; null = the natural one (the target when a probe ends the cook). */
     var focus by mutableStateOf<PlanField?>(null)
     /** What the owner changed. Mid-cook only these make an update worth sending. */
@@ -89,8 +102,9 @@ class PlannerState(initial: CookRequest?, initialAutoStop: AutoStop?, val editin
     init {
         initial?.let {
             temps[it.mode] = it.temp
-            val m = (it.seconds / 60).coerceAtLeast(1)
-            if (initialAutoStop != null) caps[it.mode] = m else minutes[it.mode] = m
+            // Rounded up, like the grill's own clock.
+            val m = ((it.seconds + 59) / 60).coerceAtLeast(1)
+            if (initialAutoStop != null || (!editing && targetC != null)) caps[it.mode] = m else minutes[it.mode] = m
         }
     }
 
@@ -163,13 +177,16 @@ class PlannerState(initial: CookRequest?, initialAutoStop: AutoStop?, val editin
         return if (f == PlanField.CAP && !thermometer(probes)) PlanField.END else f
     }
 
-    fun request(probes: List<ProbeEntry>): CookRequest {
+    /** [secondsLeft]: the running cook's time now, so a change of heat doesn't also round the clock. */
+    fun request(probes: List<ProbeEntry>, secondsLeft: Int? = null): CookRequest {
         val byProbe = thermometer(probes)
         val port = probeKey(probes).removePrefix("ninja").toIntOrNull()
+        val timeTouched = PlanField.END in touched || PlanField.CAP in touched || PlanField.MODE in touched
+        val chosen = (if (byProbe) cap else mins) * 60
         return CookRequest(
             mode = mode,
             temp = heat,
-            seconds = (if (byProbe) cap else mins) * 60,
+            seconds = if (editing && !timeTouched && secondsLeft != null) secondsLeft.coerceIn(60, spec.minutesMax * 60) else chosen,
             smoke = smoke,
             // Ignored by the grill at start; the repository re-sends it once preheat begins.
             skipPreheat = !editing && skipPreheat,
@@ -178,140 +195,275 @@ class PlannerState(initial: CookRequest?, initialAutoStop: AutoStop?, val editin
         )
     }
 
+    /** What an update would change, as "from → to" lines. */
+    fun changes(probes: List<ProbeEntry>): List<Change> {
+        val b = before
+        val r = request(probes)
+        return buildList {
+            if (b == null || b.mode != r.mode) add(Change.Mode(r.mode))
+            if (b == null || b.mode != r.mode || b.temp != r.temp) add(Change.Heat(b?.temp.takeIf { b?.mode == r.mode }, r.temp, r.mode))
+            if (PlanField.END in touched) {
+                if (thermometer(probes)) { if (beforeTarget != target || b?.mode != r.mode) add(Change.Target(beforeTarget, target)) } else add(Change.Minutes(mins))
+            }
+            if (PlanField.CAP in touched && thermometer(probes)) add(Change.Cap(cap))
+            if (b != null && b.smoke != r.smoke) add(Change.Smoke(r.smoke))
+        }
+    }
+
+    sealed interface Change {
+        data class Mode(val mode: CookMode) : Change
+        data class Heat(val from: Int?, val to: Int, val mode: CookMode) : Change
+        data class Target(val from: Int?, val to: Int) : Change
+        data class Minutes(val to: Int) : Change
+        data class Cap(val to: Int) : Change
+        data class Smoke(val on: Boolean) : Change
+    }
+
     fun autoStop(probes: List<ProbeEntry>, carryoverC: Int): AutoStop? =
         if (thermometer(probes)) AutoStop(probeKey(probes), target, target - carryoverC) else null
 }
 
 /**
- * The planner as a panel: the mode tiles, a readout of the cook's numbers (tap one), one control
- * for the selected number, and the two options as tiles. Mid-cook the mode can change too: the
- * grill takes the new program as a fresh cook command.
+ * The grill's own panel, enlarged: the programs, the display with the cook's numbers (tap one, like
+ * TEMP and TIME on the grill), and the one control that turns the selected number.
  */
 @Composable
-fun CookPlanner(p: PlannerState, probes: List<ProbeEntry>, unitsF: Boolean, carryoverC: Int) {
+fun CookPlanner(p: PlannerState, probes: List<ProbeEntry>, unitsF: Boolean, carryoverC: Int, rail: Boolean = true) {
     val view = LocalView.current
+    Column(Modifier.animateContentSize(tween(220)), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        if (rail) {
+            ProgramRail(p.mode) { view.haptic(Haptic.Tap); p.switchMode(it) }
+            if (p.editing && PlanField.MODE in p.touched) {
+                Text(stringResource(R.string.mode_switch_note), style = MaterialTheme.typography.bodyMedium, color = G.heat, modifier = Modifier.padding(horizontal = 4.dp))
+            }
+        }
+        PanelDisplay(p, probes, unitsF)
+        PanelControl(p, probes, unitsF, carryoverC)
+        PanelOptions(p)
+    }
+}
+
+/** All seven programs at once, in the grill's own order of use; nothing hides behind a scroll. */
+@Composable
+fun ProgramRail(selected: CookMode, onPick: (CookMode) -> Unit) {
+    Column {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            CookSpecs.all.forEach { s ->
+                val on = s.mode == selected
+                val press = remember { MutableInteractionSource() }
+                val fg by animateColorAsState(if (on) G.onPrimary else G.text, tween(180), label = "tileFg")
+                val name = stringResource(s.mode.label())
+                Column(
+                    Modifier
+                        .weight(1f)
+                        .height(64.dp)
+                        .control(RoundedCornerShape(17.dp), on, press)
+                        .clickable(interactionSource = press, indication = ripple(), role = Role.RadioButton, onClickLabel = name) { onPick(s.mode) }
+                        .semantics { this.selected = on },
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    Icon(painterResource(s.mode.icon()), contentDescription = null, tint = fg, modifier = Modifier.size(24.dp))
+                    Spacer(Modifier.height(4.dp))
+                    Text(stringResource(s.mode.shortLabel()), style = MaterialTheme.typography.labelSmall, color = fg, maxLines = 1, softWrap = false)
+                }
+            }
+        }
+        AnimatedContent(selected, transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(100)) }, label = "hint") { m ->
+            Text(
+                stringResource(R.string.mode_and_hint, stringResource(m.label()), stringResource(m.hint())),
+                style = MaterialTheme.typography.bodyMedium, color = G.text, maxLines = 1,
+                modifier = Modifier.fillMaxWidth().padding(start = 4.dp, top = 6.dp),
+            )
+        }
+    }
+}
+
+/** The display: dark glass, lit digits; the selected field is the one the control below turns. */
+@Composable
+private fun PanelDisplay(p: PlannerState, probes: List<ProbeEntry>, unitsF: Boolean) {
     val spec = p.spec
     val byProbe = p.thermometer(probes)
-    val key = p.probeKey(probes)
-    val probe = probes.firstOrNull { it.key == key }
+    val probe = probes.firstOrNull { it.key == p.probeKey(probes) }
     val focus = p.focused(probes)
-    Column(Modifier.animateContentSize(tween(220))) {
-        ModeRow(p.mode) { view.haptic(Haptic.Tap); p.switchMode(it) }
-        if (p.editing && PlanField.MODE in p.touched) {
-            Text(stringResource(R.string.mode_switch_note), style = MaterialTheme.typography.bodySmall, color = G.heat, modifier = Modifier.padding(top = 8.dp))
+    val shape = RoundedCornerShape(22.dp)
+    Row(
+        Modifier.fillMaxWidth().clip(shape).background(Brush.verticalGradient(listOf(G.lcdHi, G.lcd)))
+            .border(1.dp, Color.White.copy(alpha = 0.10f), shape)
+            .drawBehind { drawGlassSheen(size) }
+            .padding(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        val heatC = if (spec.isLevel) CookSpecs.GRILL_LEVEL_C[p.heat - 1] else p.heat
+        DisplayField(
+            stringResource(R.string.cell_heat), degrees(heatC.toDouble(), unitsF),
+            if (spec.isLevel) stringResource(levelName(p.heat)) else stringResource(R.string.cell_range, degrees(spec.tempMin.toDouble(), unitsF), degrees(spec.tempMax.toDouble(), unitsF)),
+            focus == PlanField.HEAT, p.editing && PlanField.HEAT in p.touched, G.lcdHeat,
+        ) { p.focus = PlanField.HEAT }
+        if (byProbe) {
+            DisplayField(
+                probe?.label ?: stringResource(R.string.finish_probe), degrees(p.target.toDouble(), unitsF),
+                donenessName(p.target) ?: stringResource(R.string.target_word),
+                focus == PlanField.END, p.editing && PlanField.END in p.touched, G.lcdInk,
+            ) { p.focus = PlanField.END }
+            DisplayField(
+                stringResource(R.string.cell_cap), clockDigits(p.cap),
+                stringResource(if (p.cap >= spec.minutesMax) R.string.cap_max else R.string.cap_limit),
+                focus == PlanField.CAP, p.editing && PlanField.CAP in p.touched, G.lcdInk,
+            ) { p.focus = PlanField.CAP }
+        } else {
+            DisplayField(
+                stringResource(if (p.editing) R.string.cell_time_left else R.string.time_title), clockDigits(p.mins),
+                stringResource(R.string.cell_hm),
+                focus == PlanField.END, p.editing && PlanField.END in p.touched, G.lcdInk,
+            ) { p.focus = PlanField.END }
         }
-        VSpace(12)
+    }
+}
 
-        // ---- readout
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            val heatC = if (spec.isLevel) CookSpecs.GRILL_LEVEL_C[p.heat - 1] else p.heat
-            ReadoutCell(
-                caption = stringResource(R.string.cell_heat),
-                value = temp(heatC.toDouble(), unitsF, withUnit = false), numeric = heatC,
-                sub = if (spec.isLevel) stringResource(levelName(p.heat)) else stringResource(R.string.cell_range, temp(spec.tempMin.toDouble(), unitsF, false), temp(spec.tempMax.toDouble(), unitsF, false)),
-                selected = focus == PlanField.HEAT, dot = p.editing && PlanField.HEAT in p.touched,
-            ) { p.focus = PlanField.HEAT }
-            if (byProbe) {
-                ReadoutCell(
-                    caption = probe?.label ?: stringResource(R.string.finish_probe),
-                    value = temp(p.target.toDouble(), unitsF, withUnit = false), numeric = p.target,
-                    sub = if (probe?.tempC == null) stringResource(R.string.probe_unplugged) else donenessName(p.target) ?: stringResource(R.string.cell_custom),
-                    selected = focus == PlanField.END, dot = p.editing && PlanField.END in p.touched,
-                ) { p.focus = PlanField.END }
-                ReadoutCell(
-                    caption = stringResource(R.string.cell_cap),
-                    value = hm(p.cap), numeric = p.cap,
-                    sub = stringResource(if (p.cap >= spec.minutesMax) R.string.cap_max else R.string.cap_limit),
-                    selected = focus == PlanField.CAP, dot = p.editing && PlanField.CAP in p.touched,
-                ) { p.focus = PlanField.CAP }
-            } else {
-                ReadoutCell(
-                    caption = stringResource(R.string.time_title),
-                    value = hm(p.mins), numeric = p.mins,
-                    sub = stringResource(if (p.editing) R.string.cell_time_left else R.string.cell_hm),
-                    selected = focus == PlanField.END, dot = p.editing && PlanField.END in p.touched,
-                ) { p.focus = PlanField.END }
+fun clockDigits(minutes: Int): String = "%d:%02d".format(minutes / 60, minutes % 60)
+
+@Composable
+private fun RowScope.DisplayField(caption: String, value: String, sub: String, selected: Boolean, changed: Boolean, ink: Color, onClick: () -> Unit) {
+    val view = LocalView.current
+    val bg by animateColorAsState(if (selected) Color.White.copy(alpha = 0.09f) else Color.Transparent, tween(180), label = "field")
+    val mark by animateColorAsState(if (selected) G.lcdAccent else Color.Transparent, tween(180), label = "mark")
+    Column(
+        Modifier.weight(1f).clip(RoundedCornerShape(17.dp)).background(bg)
+            .clickable(role = Role.Tab) { view.haptic(Haptic.Tap); onClick() }
+            .semantics { contentDescription = "$caption $value, $sub"; this.selected = selected }
+            .drawBehind {
+                val w = 30.dp.toPx()
+                drawRoundRect(mark, Offset((size.width - w) / 2, size.height - 5.dp.toPx()), Size(w, 3.dp.toPx()), CornerRadius(2.dp.toPx()))
+            }
+            .padding(top = 8.dp, bottom = 11.dp, start = 4.dp, end = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(caption, style = MaterialTheme.typography.labelMedium, color = if (selected) G.lcdAccent else G.lcdDim, maxLines = 1)
+            if (changed) {
+                Spacer(Modifier.width(5.dp))
+                Box(Modifier.size(6.dp).clip(CircleShape).background(G.lcdHeat))
             }
         }
-        VSpace(14)
+        Spacer(Modifier.height(6.dp))
+        SegText(value, 32.dp, if (selected) ink else ink.copy(alpha = 0.86f))
+        Spacer(Modifier.height(6.dp))
+        Text(sub, style = MaterialTheme.typography.labelMedium, color = G.lcdDim, maxLines = 1)
+    }
+}
 
-        // ---- the one control
-        AnimatedContent(
-            targetState = Triple(focus, byProbe, p.mode),
-            transitionSpec = { fadeIn(tween(140)) togetherWith fadeOut(tween(90)) using SizeTransform(clip = false) },
-            label = "zone",
-        ) { (f, thermo, _) ->
-            Column {
-                when (f) {
-                    PlanField.HEAT -> HeatControl(p, unitsF)
-                    PlanField.END -> {
-                        // The choice of what ends the cook exists only when a probe is actually plugged in.
-                        val reading = probes.filter { it.tempC != null }
-                        if (spec.probes && reading.isNotEmpty()) {
-                            SourceChips(
-                                reading.map { e -> e.key to e.label + " · " + temp(e.tempC, unitsF, withUnit = false) } +
-                                    ("time" to stringResource(R.string.time_title)),
-                                selected = p.source(probes),
-                                onPick = { view.haptic(Haptic.Tap); p.pickSource(it) },
-                                timerIcon = R.drawable.ic_timer, probeIcon = R.drawable.ic_thermo,
-                            )
-                            VSpace(10)
-                        }
-                        if (thermo) {
-                            // One wheel: every degree, with the doneness names written on their degrees.
-                            WheelPicker(
-                                values = (CookSpecs.PROBE_MIN..CookSpecs.PROBE_MAX).toList(),
-                                value = p.target,
-                                text = { temp(it.toDouble(), unitsF, withUnit = false) },
-                                note = { donenessName(it) },
-                                onChange = { p.target = it },
-                                marks = DONENESS.associate { it.second to G.ok },
-                            )
-                            VSpace(8)
-                            PullLine(p.target - carryoverC, carryoverC, p.target, unitsF)
-                        } else {
-                            MinutesWheel(p.mins, p.minutesRange) { p.mins = it }
-                        }
-                    }
-                    PlanField.CAP -> {
-                        MinutesWheel(p.cap, p.minutesRange) { p.cap = it }
-                        Text(
-                            stringResource(R.string.cap_hint, hm(spec.minutesMax)),
-                            style = MaterialTheme.typography.bodySmall, color = G.textSecondary, modifier = Modifier.padding(top = 8.dp),
+/** Turns the display's selected number: the grill's three levels, or a wheel for everything else. */
+@Composable
+private fun PanelControl(p: PlannerState, probes: List<ProbeEntry>, unitsF: Boolean, carryoverC: Int) {
+    val view = LocalView.current
+    val spec = p.spec
+    AnimatedContent(
+        targetState = Triple(p.focused(probes), p.thermometer(probes), p.mode),
+        transitionSpec = { fadeIn(tween(160)) togetherWith fadeOut(tween(90)) using SizeTransform(clip = false) },
+        label = "control",
+    ) { (f, thermo, _) ->
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            when (f) {
+                PlanField.HEAT, PlanField.MODE, PlanField.OPTIONS -> HeatControl(p, unitsF)
+                PlanField.END -> {
+                    // The choice of what ends the cook exists only when a probe is actually plugged in.
+                    val reading = probes.filter { it.tempC != null }
+                    if (spec.probes && reading.isNotEmpty()) {
+                        SourceChips(
+                            reading.map { e -> e.key to e.label + " · " + temp(e.tempC, unitsF, withUnit = false) } + ("time" to stringResource(R.string.by_time)),
+                            selected = p.source(probes),
+                            onPick = { view.haptic(Haptic.Tap); p.pickSource(it) },
+                            timerIcon = R.drawable.ic_timer, probeIcon = R.drawable.ic_thermo,
                         )
                     }
-                    PlanField.OPTIONS, PlanField.MODE -> Unit
+                    if (thermo) {
+                        WheelPicker(
+                            values = (CookSpecs.PROBE_MIN..CookSpecs.PROBE_MAX).toList(),
+                            value = p.target,
+                            text = { temp(it.toDouble(), unitsF, withUnit = false) },
+                            note = { donenessName(it) },
+                            onChange = { p.target = it },
+                        )
+                        DonenessRow(p.target, unitsF) { p.target = it }
+                        PullLine(p.target - carryoverC, carryoverC, p.target, unitsF)
+                    } else {
+                        MinutesWheel(p.mins, p.minutesRange) { p.mins = it }
+                        if (p.editing) TimeNudges(p.mins) { p.mins = it }
+                    }
+                }
+                PlanField.CAP -> {
+                    MinutesWheel(p.cap, p.minutesRange) { p.cap = it }
+                    Text(stringResource(R.string.cap_hint, hm(spec.minutesMax)), style = MaterialTheme.typography.bodyMedium, color = G.textSecondary, modifier = Modifier.padding(horizontal = 4.dp))
                 }
             }
         }
+    }
+}
 
-        // ---- options
-        val showSmoke = spec.smoke != SmokeRule.NEVER
-        val showSkip = !p.editing
-        if (showSmoke || showSkip) {
-            VSpace(14)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (showSmoke) {
-                    OptionTile(
-                        R.drawable.ic_mode_smoke, stringResource(R.string.woodfire),
-                        stringResource(
-                            when {
-                                spec.smoke == SmokeRule.REQUIRED -> R.string.woodfire_always
-                                p.smoke -> R.string.woodfire_on
-                                else -> R.string.opt_off
-                            },
-                        ),
-                        on = p.smoke, enabled = spec.smoke == SmokeRule.OPTIONAL,
-                    ) { p.smoke = !p.smoke }
-                }
-                if (showSkip) {
-                    OptionTile(
-                        R.drawable.ic_skip, stringResource(R.string.skip_tile),
-                        stringResource(if (p.skipPreheat) R.string.skip_on else R.string.opt_off),
-                        on = p.skipPreheat, enabled = true,
-                    ) { p.skipPreheat = !p.skipPreheat }
-                }
+/** Doneness by name: one tap, and the wheel rolls to its degree. */
+@Composable
+private fun DonenessRow(target: Int, unitsF: Boolean, onPick: (Int) -> Unit) {
+    val view = LocalView.current
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        DONENESS.forEach { (name, c) ->
+            val on = c == target
+            val press = remember { MutableInteractionSource() }
+            val fg = if (on) G.onPrimary else G.text
+            Column(
+                Modifier.weight(1f).height(54.dp).control(RoundedCornerShape(14.dp), on, press)
+                    .clickable(interactionSource = press, indication = ripple(), role = Role.RadioButton) { view.haptic(Haptic.Tap); onPick(c) },
+                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center,
+            ) {
+                Text(temp(c.toDouble(), unitsF, withUnit = false), style = MaterialTheme.typography.titleSmall.merge(Numeric), color = fg, maxLines = 1)
+                Text(stringResource(name), style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp), color = fg, maxLines = 1, softWrap = false)
             }
+        }
+    }
+}
+
+/** A running timer is usually changed by a few minutes, not set anew. */
+@Composable
+private fun TimeNudges(mins: Int, onPick: (Int) -> Unit) {
+    val view = LocalView.current
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        listOf(-5, -1, 1, 5, 10).forEach { d ->
+            val press = remember { MutableInteractionSource() }
+            Box(
+                Modifier.weight(1f).height(44.dp).control(RoundedCornerShape(13.dp), false, press)
+                    .clickable(interactionSource = press, indication = ripple(), role = Role.Button) { view.haptic(Haptic.Tap); onPick(mins + d) },
+                contentAlignment = Alignment.Center,
+            ) { Text(ltr(if (d > 0) "+$d" else "$d"), style = MaterialTheme.typography.titleSmall.merge(Numeric), color = G.text) }
+        }
+    }
+}
+
+@Composable
+private fun PanelOptions(p: PlannerState) {
+    val spec = p.spec
+    val showSmoke = spec.smoke != SmokeRule.NEVER
+    val showSkip = !p.editing
+    if (!showSmoke && !showSkip) return
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (showSmoke) {
+            OptionTile(
+                R.drawable.ic_mode_smoke, stringResource(R.string.woodfire),
+                stringResource(
+                    when {
+                        spec.smoke == SmokeRule.REQUIRED -> R.string.woodfire_always
+                        p.smoke -> R.string.woodfire_on
+                        else -> R.string.opt_off
+                    },
+                ),
+                on = p.smoke, enabled = spec.smoke == SmokeRule.OPTIONAL,
+            ) { p.smoke = !p.smoke }
+        }
+        if (showSkip) {
+            OptionTile(
+                R.drawable.ic_skip, stringResource(R.string.skip_tile),
+                stringResource(if (p.skipPreheat) R.string.skip_on else R.string.opt_off),
+                on = p.skipPreheat, enabled = true,
+            ) { p.skipPreheat = !p.skipPreheat }
         }
     }
 }
@@ -377,59 +529,6 @@ private fun PullLine(pullC: Int, carryoverC: Int, targetC: Int, unitsF: Boolean)
     Text(text, style = MaterialTheme.typography.bodyMedium.merge(Numeric), color = G.textSecondary)
 }
 
-/**
- * Asked before any heat: what will happen, in three lines, and the safety note. Updating a running
- * cook asks too, since it can raise the heat.
- */
-@Composable
-fun CookConfirmDialog(
-    request: CookRequest,
-    autoStop: AutoStop?,
-    probes: List<ProbeEntry>,
-    unitsF: Boolean,
-    editing: Boolean,
-    onConfirm: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = G.surface,
-        icon = {
-            Box(Modifier.size(44.dp).clip(RoundedCornerShape(22.dp)).background(G.heatContainer), contentAlignment = Alignment.Center) {
-                Icon(painterResource(R.drawable.ic_flame), contentDescription = null, tint = G.heat, modifier = Modifier.size(22.dp))
-            }
-        },
-        title = { Text(stringResource(if (editing) R.string.confirm_update_title else R.string.confirm_ignite_title), color = G.text) },
-        text = {
-            Column {
-                SummaryRow(stringResource(R.string.sheet_mode), heatSummary(request, unitsF))
-                HorizontalDivider(color = G.surfaceAlt)
-                SummaryRow(stringResource(R.string.sum_finish), finishSummary(request, autoStop, probes, unitsF))
-                HorizontalDivider(color = G.surfaceAlt)
-                SummaryRow(stringResource(R.string.woodfire), stringResource(if (request.smoke) R.string.sum_on else R.string.sum_off))
-                VSpace(12)
-                Text(
-                    stringResource(R.string.confirm_ignite_hint),
-                    style = MaterialTheme.typography.bodyMedium, color = G.textSecondary,
-                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(G.surfaceAlt).padding(12.dp),
-                )
-            }
-        },
-        confirmButton = {
-            Button(onClick = onConfirm) { Text(stringResource(if (editing) R.string.cook_update else R.string.ignite_short)) }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) } },
-    )
-}
-
-@Composable
-private fun SummaryRow(label: String, value: String) {
-    Row(Modifier.fillMaxWidth().padding(vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(label, style = MaterialTheme.typography.bodyLarge, color = G.textSecondary, modifier = Modifier.weight(1f))
-        Text(value, style = MaterialTheme.typography.titleMedium.merge(Numeric), color = G.text)
-    }
-}
-
 /** "Grill · High (265°)", "Roast · 180°". */
 @Composable
 fun heatSummary(r: CookRequest, unitsF: Boolean): String {
@@ -451,49 +550,27 @@ fun finishSummary(r: CookRequest, a: AutoStop?, probes: List<ProbeEntry>, unitsF
         hm(r.seconds / 60)
     }
 
-// ------------------------------------------------------------------ parts
-
-@Composable
-private fun ModeRow(selected: CookMode, onPick: (CookMode) -> Unit) {
-    Row(
-        // Room around the tiles for their shadows.
-        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        CookSpecs.all.forEach { s -> ModeTile(s.mode, s.mode == selected) { onPick(s.mode) } }
-    }
-}
-
-@Composable
-private fun ModeTile(mode: CookMode, selected: Boolean, onClick: () -> Unit) {
-    val fg by animateColorAsState(if (selected) G.onPrimary else G.text, tween(180), label = "tileFg")
-    val press = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
-    Column(
-        Modifier
-            .widthIn(min = 72.dp)
-            .heightIn(min = 64.dp)
-            .control(RoundedCornerShape(16.dp), selected, press)
-            .clickable(interactionSource = press, indication = androidx.compose.material3.ripple(), role = Role.RadioButton, onClick = onClick)
-            .padding(vertical = 8.dp, horizontal = 10.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        Icon(painterResource(mode.icon()), contentDescription = null, tint = fg, modifier = Modifier.size(22.dp))
-        Spacer(Modifier.height(4.dp))
-        Text(stringResource(mode.label()), style = MaterialTheme.typography.labelLarge, color = fg, maxLines = 1)
-    }
-}
-
 /** Beef and lamb doneness as final temperatures after resting; the pull point follows from them. */
-private val DONENESS = listOf(
+val DONENESS = listOf(
     R.string.doneness_rare to 52, R.string.doneness_medium_rare to 56, R.string.doneness_medium to 60,
     R.string.doneness_medium_well to 65, R.string.doneness_well to 70,
 )
 
+/** The whole plan in one short line: "Grill high · until 56° on black", "Roast 180° · 0:25". */
+@Composable
+fun planLine(r: CookRequest, a: AutoStop?, probes: List<ProbeEntry>, unitsF: Boolean): String {
+    val heat = stringResource(r.mode.label()) + " " + if (r.mode == CookMode.GRILL) stringResource(levelName(r.temp)) else temp(r.temp.toDouble(), unitsF, withUnit = false)
+    val end = if (a != null) stringResource(R.string.plan_until, probes.firstOrNull { it.key == a.probeKey }?.label.orEmpty(), temp(a.targetC.toDouble(), unitsF, withUnit = false)) else hm(r.seconds / 60)
+    return listOfNotNull(heat, end, stringResource(R.string.plan_smoke).takeIf { r.smoke && r.mode != CookMode.SMOKER }).joinToString(" · ")
+}
+
+@androidx.annotation.StringRes
+fun donenessRes(targetC: Int): Int? = DONENESS.firstOrNull { it.second == targetC }?.first
+
 @Composable
 fun donenessName(targetC: Int): String? = DONENESS.firstOrNull { it.second == targetC }?.let { stringResource(it.first) }
 
-private fun levelName(level: Int): Int = listOf(R.string.heat_lo, R.string.heat_med, R.string.heat_hi)[(level - 1).coerceIn(0, 2)]
+fun levelName(level: Int): Int = listOf(R.string.heat_lo, R.string.heat_med, R.string.heat_hi)[(level - 1).coerceIn(0, 2)]
 
 /** Hours and minutes the way the grill writes them: 0:25, 4:00. Digits only, isolated left-to-right. */
 fun hm(minutes: Int): String = ltr("%d:%02d".format(minutes / 60, minutes % 60))

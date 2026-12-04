@@ -15,6 +15,7 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -97,17 +98,37 @@ fun rememberShake(trigger: Long?): Animatable<Float, *> {
 
 // ------------------------------------------------------------------ surfaces
 
-/** One surface for one group. Elevation is tone alone: no outline, no shadow. */
+/** Glass on the sky: see-through, with a lit edge and no shadow (a shadow would show through it). */
 @Composable
-fun Card(modifier: Modifier = Modifier, color: Color = G.surface, padding: Int = 18, content: @Composable ColumnScope.() -> Unit) {
-    Column(
-        modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(color)
-            .padding(padding.dp),
-        content = content,
-    )
+fun Modifier.glass(shape: Shape, color: Color = G.glass): Modifier =
+    clip(shape).background(color).border(1.dp, Brush.verticalGradient(listOf(G.glassEdge, G.glassEdge.copy(alpha = G.glassEdge.alpha * 0.25f))), shape)
+
+/** One piece of glass for one group. */
+@Composable
+fun Card(modifier: Modifier = Modifier, color: Color = G.glass, padding: Int = 16, content: @Composable ColumnScope.() -> Unit) {
+    Column(modifier.fillMaxWidth().glass(RoundedCornerShape(22.dp), color).padding(padding.dp), content = content)
+}
+
+/** A round glass button for the top of a screen: the same size and material as home's dock. */
+@Composable
+fun GlassButton(@DrawableRes icon: Int, description: String, tint: Color = G.text, onClick: () -> Unit) {
+    Box(
+        Modifier.size(46.dp).glass(CircleShape).clickable(role = Role.Button, onClickLabel = description, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) { Icon(painterResource(icon), contentDescription = description, tint = tint, modifier = Modifier.size(20.dp)) }
+}
+
+/** The top of every screen but home: back and the title, at home's height and margins. */
+@Composable
+fun ScreenBar(title: String, onBack: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        GlassButton(com.example.mygrill.R.drawable.ic_back, androidx.compose.ui.res.stringResource(com.example.mygrill.R.string.back), onClick = onBack)
+        Spacer(Modifier.width(14.dp))
+        Text(title, style = MaterialTheme.typography.headlineSmall, color = G.text, maxLines = 1, modifier = Modifier.weight(1f))
+    }
 }
 
 @Composable
@@ -117,48 +138,6 @@ fun SectionTitle(text: String, modifier: Modifier = Modifier, trailing: String? 
         if (trailing != null) Text(trailing, style = MaterialTheme.typography.bodySmall, color = G.textMuted)
     }
 }
-
-/**
- * The page ground is a sky: deep blue at the top fading to a pale horizon, a slow sun drifting
- * along the top, a few soft clouds drifting the other way, and a white studio light behind the
- * grill that lifts the photo off it. While it cooks the sun and the light warm toward a sunset.
- */
-@Composable
-fun HeatBackground(heating: Boolean, modifier: Modifier = Modifier, content: @Composable BoxScope.() -> Unit) {
-    val warm by androidx.compose.animation.core.animateFloatAsState(if (heating) 1f else 0f, tween(1400), label = "warm")
-    val drift by rememberInfiniteTransition(label = "bg").animateFloat(
-        0f, 1f, infiniteRepeatable(tween(24_000, easing = LinearEasing), RepeatMode.Reverse), label = "drift",
-    )
-    val c = G
-    Box(
-        modifier.fillMaxSize().drawBehind {
-            val w = size.width
-            val h = size.height
-            val top = lerp(c.groundTop, c.spotWarm.copy(alpha = 1f), warm * 0.25f)
-            drawRect(Brush.verticalGradient(0f to top, 0.5f to c.bg, 1f to c.groundBottom))
-            val sun = Offset(w * (0.15f + 0.7f * drift), h * 0.03f + h * 0.01f * sin(drift * 6f))
-            val sunR = w * 0.72f
-            drawCircle(Brush.radialGradient(listOf(lerp(c.sun, c.heatFill.copy(alpha = 0.32f), warm), Color.Transparent), sun, sunR), sunR, sun)
-            // Each cloud is a few soft puffs in a row; they drift against the sun.
-            val shift = (0.5f - drift) * w * 0.10f
-            for ((x, y, r) in CLOUD_PUFFS) {
-                val p = Offset(w * x + shift, h * y)
-                drawCircle(Brush.radialGradient(listOf(c.haze, Color.Transparent), p, w * r), w * r, p)
-            }
-            // The studio light sits behind the grill photo near the top of the page.
-            val spot = Offset(w * 0.5f, minOf(h * 0.27f, 290.dp.toPx()))
-            val spotR = w * 0.78f
-            drawCircle(Brush.radialGradient(listOf(lerp(c.spot, c.spotWarm, warm), Color.Transparent), spot, spotR), spotR, spot)
-            drawRect(Brush.radialGradient(listOf(Color.Transparent, c.vignette), Offset(w / 2, h * 0.42f), maxOf(w, h) * 0.85f))
-        },
-    ) { content() }
-}
-
-/** Cloud puffs as (x, y) fractions of the page and a radius as a fraction of its width. */
-private val CLOUD_PUFFS = listOf(
-    Triple(0.06f, 0.075f, 0.16f), Triple(0.20f, 0.065f, 0.20f), Triple(0.34f, 0.08f, 0.13f),
-    Triple(0.70f, 0.17f, 0.12f), Triple(0.82f, 0.155f, 0.17f), Triple(0.95f, 0.17f, 0.12f),
-)
 
 // ------------------------------------------------------------------ controls
 
