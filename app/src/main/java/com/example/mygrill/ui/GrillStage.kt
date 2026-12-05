@@ -84,8 +84,8 @@ import kotlin.math.PI
 import kotlin.math.sin
 
 /**
- * Both grill pictures (res/drawable-nodpi/grill_closed / grill_open: our own drawings, or a local
- * build's photos) share one canvas (720×715) at one scale, aligned on the control panel's display,
+ * Both grill pictures (res/drawable-nodpi/grill_closed / grill_open: Ninja's product photos of the
+ * OG901, cut out) share one canvas (720×715) at one scale, aligned on the control panel's display,
  * so opening the lid never resizes the grill. The fractions below are that canvas's display window.
  */
 private const val PHOTO_ASPECT = 720f / 715f

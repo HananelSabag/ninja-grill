@@ -26,7 +26,7 @@ Used beside a hot grill with one free hand, at arm's length, outdoors in dayligh
 - No recipes or cooking charts (explicit). Presets and history are deferred.
 
 ## Brand Commitments
-- App name: "Ninja Grill". Unofficial, not affiliated with SharkNinja; no vendor logos or product photos in the published app.
+- App name: "Ninja Grill". Unofficial, not affiliated with SharkNinja. The grill is shown with Ninja's own product photos of the OG901 (the owner's call, 2026-12-05), credited in the README and taken down if the rights holder asks; no other vendor logos.
 - Colour anchor: an open sky (day and night), with the grill's slate blue hood in front of it.
 - Both light and dark themes, chosen in settings.
 - Inspiration: the official Ninja Pro Connect app minus its step-by-step wizards and repeated "did you add a thermometer?" prompts; leading thermometer and cooking apps.

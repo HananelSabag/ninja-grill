@@ -32,8 +32,8 @@ android {
         applicationId = "com.example.mygrill"
         minSdk = 26
         targetSdk = 37
-        versionCode = 3
-        versionName = "1.0"
+        versionCode = 4
+        versionName = "1.0.1"
 
         buildConfigField("String", "AUTH0_BASE", secret("auth0.base"))
         buildConfigField("String", "AUTH0_AUDIENCE", secret("auth0.audience"))
